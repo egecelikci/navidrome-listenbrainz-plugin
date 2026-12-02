@@ -11,7 +11,7 @@ name = "plugin"
 crate-type = ["cdylib"]
 
 [dependencies]
-nd-pdk = { git = "https://github.com/navidrome/navidrome", rev = "101145742f4762164202cb4858c9126258bdc463" }
+nd-pdk = { git = "https://github.com/navidrome/navidrome", rev = "b2debbb31c4c75cfede0c9f757c1abd03de476d4" }
 extism-pdk = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
