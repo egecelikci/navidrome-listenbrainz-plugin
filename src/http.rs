@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use extism_pdk::warn;
 use nd_pdk::host::{http, subsonicapi};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::UserLink;
@@ -25,10 +26,60 @@ pub(crate) const HTTP_TIMEOUT_MS: i32 = 10_000;
 
 /// Why an API call stopped the pass instead of continuing.
 pub(crate) enum Stop {
-    /// Transient: rate limited or server error. Retry on the next pass.
+    /// Rate limited or server error. Retry on the next scheduled pass.
     RateLimited,
+    /// Upstream returned a malformed non-JSON response (for example a gateway HTML page with
+    /// HTTP 200). Retry shortly via the bounded scheduler retry.
+    Transient(String),
     /// Permanent for this pass: authentication, malformed input, network failure.
     Fatal(String),
+}
+
+/// Per-pass API pacing plus whether an upstream JSON endpoint returned a malformed response.
+/// A transient failure asks the scheduler callback to retry the whole pass once after a short
+/// delay; it is never set for rate limits or 5xx responses, which wait for the next cron tick.
+#[derive(Debug, Default)]
+pub(crate) struct ApiState {
+    called: bool,
+    transient: bool,
+}
+
+impl ApiState {
+    /// Sleeps `delay_ms` when a prior remote call already ran in this pass, then marks the pass
+    /// as having called the network.
+    pub(crate) fn mark_called(&mut self, delay_ms: u64) {
+        if self.called {
+            sleep_ms(delay_ms);
+        }
+        self.called = true;
+    }
+
+    /// Flags a malformed response from an upstream JSON endpoint for a bounded retry.
+    pub(crate) fn mark_transient(&mut self) {
+        self.transient = true;
+    }
+
+    /// True when the pass saw a transient malformed response and should be retried shortly.
+    pub(crate) fn transient_seen(&self) -> bool {
+        self.transient
+    }
+}
+
+/// Parses an upstream JSON response body. A malformed body is treated as transient because
+/// ListenBrainz gateways occasionally return HTML error pages with HTTP 200.
+pub(crate) fn parse_json<T: DeserializeOwned>(
+    body: &[u8],
+    context: &str,
+    api: &mut ApiState,
+) -> Result<T, String> {
+    let text = std::str::from_utf8(body).map_err(|e| {
+        api.mark_transient();
+        format!("invalid UTF-8 {context}: {e}")
+    })?;
+    serde_json::from_str(text).map_err(|e| {
+        api.mark_transient();
+        format!("malformed {context}: {e}")
+    })
 }
 
 /// Sends one HTTP request through Navidrome's host client, sleeping `delay_ms` beforehand when
@@ -39,12 +90,9 @@ pub(crate) fn send_request(
     auth: Option<&str>,
     body: Option<Vec<u8>>,
     delay_ms: u64,
-    api_called: &mut bool,
+    api: &mut ApiState,
 ) -> Result<http::HTTPResponse, String> {
-    if *api_called {
-        sleep_ms(delay_ms);
-    }
-    *api_called = true;
+    api.mark_called(delay_ms);
 
     let mut headers = HashMap::new();
     if let Some(auth) = auth {
@@ -75,10 +123,9 @@ pub(crate) fn api_get(
     url: &str,
     auth: Option<&str>,
     delay_ms: u64,
-    api_called: &mut bool,
+    api: &mut ApiState,
 ) -> Result<(String, bool), Stop> {
-    let response = send_request("GET", url, auth, None, delay_ms, api_called)
-        .map_err(Stop::Fatal)?;
+    let response = send_request("GET", url, auth, None, delay_ms, api).map_err(Stop::Fatal)?;
     if response.status_code == 429 {
         log_rate_limit(&response.headers);
         return Err(Stop::RateLimited);
@@ -87,8 +134,13 @@ pub(crate) fn api_get(
         return Err(classify_stop(response.status_code));
     }
     let exhausted = rate_limit_exhausted(&response.headers);
-    let body = String::from_utf8(response.body)
-        .map_err(|e| Stop::Fatal(format!("invalid UTF-8 response: {e}")))?;
+    let body = match String::from_utf8(response.body) {
+        Ok(body) => body,
+        Err(e) => {
+            api.mark_transient();
+            return Err(Stop::Transient(format!("invalid UTF-8 response: {e}")));
+        }
+    };
     Ok((body, exhausted))
 }
 
@@ -97,13 +149,13 @@ pub(crate) fn api_get(
 pub(crate) fn resolve_lb_username(
     token: &str,
     delay_ms: u64,
-    api_called: &mut bool,
+    api: &mut ApiState,
 ) -> Result<(Option<String>, bool), Stop> {
     let url = format!("{LB_ROOT}/validate-token");
     let auth = format!("Token {token}");
-    let (body, exhausted) = api_get(&url, Some(&auth), delay_ms, api_called)?;
-    let parsed: TokenValidation = serde_json::from_str(&body)
-        .map_err(|e| Stop::Fatal(format!("malformed validate-token response: {e}")))?;
+    let (body, exhausted) = api_get(&url, Some(&auth), delay_ms, api)?;
+    let parsed: TokenValidation =
+        parse_json(body.as_bytes(), "validate-token response", api).map_err(Stop::Transient)?;
     if !parsed.valid {
         return Ok((None, exhausted));
     }
@@ -542,6 +594,40 @@ mod tests {
             Some("2024-05-05T00:00:00Z")
         );
         assert!(result.song.is_empty());
+    }
+
+    #[test]
+    fn parse_json_marks_gateway_html_as_transient_and_keeps_valid_responses_clean() {
+        let mut api = ApiState::default();
+        let err = parse_json::<TokenValidation>(
+            b"<html><body>502 Bad Gateway</body></html>",
+            "validate-token response",
+            &mut api,
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(err.contains("malformed validate-token response"));
+        assert!(api.transient_seen());
+
+        let mut api = ApiState::default();
+        let err = parse_json::<TokenValidation>(b"\xff\xfe", "validate-token response", &mut api)
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("invalid UTF-8 validate-token response"));
+        assert!(api.transient_seen());
+
+        let mut api = ApiState::default();
+        let parsed: TokenValidation = match parse_json(
+            br#"{"valid":true,"user_name":"alice"}"#,
+            "validate-token response",
+            &mut api,
+        ) {
+            Ok(value) => value,
+            Err(e) => panic!("valid response rejected: {e}"),
+        };
+        assert!(parsed.valid);
+        assert_eq!(parsed.user_name.as_deref(), Some("alice"));
+        assert!(!api.transient_seen());
     }
 
     #[test]

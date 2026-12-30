@@ -7,8 +7,8 @@ use nd_pdk::host::{config, kvstore, subsonicapi};
 use serde::Deserialize;
 
 use crate::http::{
-    api_get, deadline_reached, favorite_items, is_valid_mbid, percent_encode, subsonic_call_ok,
-    SearchItem, Stop, SubsonicEnvelope,
+    api_get, deadline_reached, favorite_items, is_valid_mbid, parse_json, percent_encode,
+    subsonic_call_ok, ApiState, SearchItem, Stop, SubsonicEnvelope,
 };
 use crate::{Settings, UserLink};
 
@@ -123,7 +123,7 @@ pub(crate) fn sync_critiquebrainz(
     link: &UserLink,
     lb_username: Option<&str>,
     budget: i64,
-    api_called: &mut bool,
+    api: &mut ApiState,
     deadline_ms: i64,
 ) -> bool {
     if deadline_reached(deadline_ms) {
@@ -139,7 +139,7 @@ pub(crate) fn sync_critiquebrainz(
             return false;
         }
     };
-    let user_id = match resolve_cb_user_id(username, settings.request_delay_ms, api_called) {
+    let user_id = match resolve_cb_user_id(username, settings.request_delay_ms, api) {
         Ok((Some(user_id), exhausted)) => {
             if exhausted {
                 warn!(
@@ -156,6 +156,10 @@ pub(crate) fn sync_critiquebrainz(
         Err(Stop::RateLimited) => {
             warn!("CritiqueBrainz sync: rate limited while resolving '{username}'; stopping pass");
             return true;
+        }
+        Err(Stop::Transient(message)) => {
+            warn!("CritiqueBrainz sync: transient error resolving '{username}': {message}");
+            return false;
         }
         Err(Stop::Fatal(message)) => {
             warn!("CritiqueBrainz sync: could not resolve '{username}': {message}");
@@ -183,7 +187,7 @@ pub(crate) fn sync_critiquebrainz(
             *rule,
             &mut settled,
             budget - changes,
-            api_called,
+            api,
             deadline_ms,
         );
         changes += attempted;
@@ -199,12 +203,12 @@ pub(crate) fn sync_critiquebrainz(
 fn resolve_cb_user_id(
     username: &str,
     delay_ms: u64,
-    api_called: &mut bool,
+    api: &mut ApiState,
 ) -> Result<(Option<String>, bool), Stop> {
     let url = format!("{CB_ROOT}/user/{}", percent_encode(username));
-    let (body, exhausted) = api_get(&url, None, delay_ms, api_called)?;
-    let parsed: CbUserEnvelope = serde_json::from_str(&body)
-        .map_err(|e| Stop::Fatal(format!("malformed user response: {e}")))?;
+    let (body, exhausted) = api_get(&url, None, delay_ms, api)?;
+    let parsed: CbUserEnvelope =
+        parse_json(body.as_bytes(), "user response", api).map_err(Stop::Transient)?;
     Ok((
         parsed.user.map(|user| user.id).filter(|id| !id.is_empty()),
         exhausted,
@@ -221,7 +225,7 @@ fn sync_cb_entity(
     rule: CbRule,
     settled: &mut HashMap<String, String>,
     budget: i64,
-    api_called: &mut bool,
+    api: &mut ApiState,
     deadline_ms: i64,
 ) -> (i64, bool) {
     let mut changes = 0i64;
@@ -251,7 +255,7 @@ fn sync_cb_entity(
             percent_encode(user_id),
             entity.cb_name()
         );
-        let (body, exhausted) = match api_get(&url, None, settings.request_delay_ms, api_called) {
+        let (body, exhausted) = match api_get(&url, None, settings.request_delay_ms, api) {
             Ok(page) => page,
             Err(Stop::RateLimited) => {
                 warn!(
@@ -259,6 +263,13 @@ fn sync_cb_entity(
                     entity.cb_name()
                 );
                 rate_limited = true;
+                break;
+            }
+            Err(Stop::Transient(message)) => {
+                warn!(
+                    "CritiqueBrainz sync: {} pausing on transient response: {message}",
+                    entity.cb_name()
+                );
                 break;
             }
             Err(Stop::Fatal(message)) => {
@@ -269,13 +280,11 @@ fn sync_cb_entity(
                 break;
             }
         };
-        let page: CbReviewPage = match serde_json::from_str(&body) {
+        let context = format!("{} page", entity.cb_name());
+        let page: CbReviewPage = match parse_json(body.as_bytes(), &context, api) {
             Ok(page) => page,
-            Err(e) => {
-                warn!(
-                    "CritiqueBrainz sync: malformed {} page: {e}",
-                    entity.cb_name()
-                );
+            Err(message) => {
+                warn!("CritiqueBrainz sync: {message}");
                 break;
             }
         };

@@ -8,8 +8,8 @@ use nd_pdk::types::SongRef;
 use serde::Deserialize;
 
 use crate::http::{
-    api_get, deadline_reached, favorite_items, is_valid_mbid, log_rate_limit, percent_encode,
-    rate_limit_exhausted, send_request, Stop, SubsonicEnvelope, LB_ROOT,
+    api_get, deadline_reached, favorite_items, is_valid_mbid, log_rate_limit, parse_json,
+    percent_encode, rate_limit_exhausted, send_request, ApiState, Stop, SubsonicEnvelope, LB_ROOT,
 };
 use crate::{Settings, UserLink};
 
@@ -34,7 +34,7 @@ pub(crate) fn sync_user(
     settings: &Settings,
     link: &UserLink,
     lb_username: &str,
-    api_called: &mut bool,
+    api: &mut ApiState,
     deadline_ms: i64,
 ) -> bool {
     let mut settled = load_settled(&link.nd_username);
@@ -46,7 +46,7 @@ pub(crate) fn sync_user(
             lb_username,
             &mut settled,
             budget,
-            api_called,
+            api,
             deadline_ms,
         );
         budget -= applied;
@@ -55,7 +55,7 @@ pub(crate) fn sync_user(
         }
     }
     if settings.sync_outbound && budget > 0 && !deadline_reached(deadline_ms) {
-        return sync_outbound(settings, link, &mut settled, budget, api_called, deadline_ms);
+        return sync_outbound(settings, link, &mut settled, budget, api, deadline_ms);
     }
     false
 }
@@ -104,7 +104,7 @@ fn sync_inbound(
     lb_username: &str,
     settled: &mut HashSet<String>,
     budget: i64,
-    api_called: &mut bool,
+    api: &mut ApiState,
     deadline_ms: i64,
 ) -> (i64, bool) {
     let mut applied = 0i64;
@@ -120,23 +120,26 @@ fn sync_inbound(
             percent_encode(lb_username)
         );
         let auth = format!("Token {}", link.token);
-        let (body, exhausted) =
-            match api_get(&url, Some(&auth), settings.request_delay_ms, api_called) {
-                Ok(page) => page,
-                Err(Stop::RateLimited) => {
-                    warn!("ListenBrainz sync: inbound pausing (rate limited or server error)");
-                    rate_limited = true;
-                    break;
-                }
-                Err(Stop::Fatal(message)) => {
-                    warn!("ListenBrainz sync: inbound stopped: {message}");
-                    break;
-                }
-            };
-        let page: FeedbackPage = match serde_json::from_str(&body) {
+        let (body, exhausted) = match api_get(&url, Some(&auth), settings.request_delay_ms, api) {
             Ok(page) => page,
-            Err(e) => {
-                warn!("ListenBrainz sync: malformed feedback page: {e}");
+            Err(Stop::RateLimited) => {
+                warn!("ListenBrainz sync: inbound pausing (rate limited or server error)");
+                rate_limited = true;
+                break;
+            }
+            Err(Stop::Transient(message)) => {
+                warn!("ListenBrainz sync: inbound pausing on transient response: {message}");
+                break;
+            }
+            Err(Stop::Fatal(message)) => {
+                warn!("ListenBrainz sync: inbound stopped: {message}");
+                break;
+            }
+        };
+        let page: FeedbackPage = match parse_json(body.as_bytes(), "feedback page", api) {
+            Ok(page) => page,
+            Err(message) => {
+                warn!("ListenBrainz sync: {message}");
                 break;
             }
         };
@@ -280,7 +283,7 @@ fn sync_outbound(
     link: &UserLink,
     settled: &mut HashSet<String>,
     budget: i64,
-    api_called: &mut bool,
+    api: &mut ApiState,
     deadline_ms: i64,
 ) -> bool {
     let uri = format!("getStarred2?u={}", percent_encode(&link.nd_username));
@@ -333,7 +336,7 @@ fn sync_outbound(
             continue;
         }
         let (status, exhausted) =
-            match submit_love(&link.token, &mbid, settings.request_delay_ms, api_called) {
+            match submit_love(&link.token, &mbid, settings.request_delay_ms, api) {
                 Ok(result) => result,
                 Err(e) => {
                     warn!("ListenBrainz sync: feedback request failed: {e}");
@@ -371,20 +374,29 @@ fn submit_love(
     token: &str,
     mbid: &str,
     delay_ms: u64,
-    api_called: &mut bool,
+    api: &mut ApiState,
 ) -> Result<(Status, bool), String> {
     let payload = serde_json::json!({ "recording_mbid": mbid, "score": 1 });
     let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
     let url = format!("{LB_ROOT}/feedback/recording-feedback");
     let auth = format!("Token {token}");
-    let response = send_request("POST", &url, Some(&auth), Some(body), delay_ms, api_called)?;
+    let response = send_request("POST", &url, Some(&auth), Some(body), delay_ms, api)?;
 
     if response.status_code == 429 {
         log_rate_limit(&response.headers);
     }
     let exhausted = rate_limit_exhausted(&response.headers);
     let status = match response.status_code {
-        200..=299 => Status::Ok,
+        200..=299 => {
+            // A 2xx HTML gateway page must not be mistaken for an accepted Love, or the
+            // recording would be marked settled without ever reaching ListenBrainz.
+            let ack: FeedbackResponse = parse_json(&response.body, "feedback response", api)?;
+            if ack.status == "ok" {
+                Status::Ok
+            } else {
+                return Err(format!("unexpected feedback response status '{}'", ack.status));
+            }
+        }
         401 | 403 => Status::AuthFailed,
         429 | 500..=599 => Status::RateLimited,
         400..=499 => Status::Skip,
@@ -411,6 +423,13 @@ struct FeedbackEntry {
     recording_mbid: Option<String>,
     #[serde(default)]
     score: i64,
+}
+
+/// Acknowledgement from `POST /1/feedback/recording-feedback`.
+#[derive(Debug, Deserialize)]
+struct FeedbackResponse {
+    #[serde(default)]
+    status: String,
 }
 
 #[cfg(test)]

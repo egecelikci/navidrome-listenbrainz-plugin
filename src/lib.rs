@@ -33,7 +33,7 @@ use crate::history::{
     HISTORY_POLL_PREFIX, HISTORY_QUEUE,
 };
 use crate::http::{
-    deadline_reached, now_unix_ms, resolve_lb_username, Stop, MIN_REQUEST_DELAY_MS,
+    deadline_reached, now_unix_ms, resolve_lb_username, ApiState, Stop, MIN_REQUEST_DELAY_MS,
 };
 use crate::loves::sync_user;
 
@@ -44,6 +44,11 @@ nd_pdk::register_taskworker_task_execute!(SyncPlugin);
 
 /// Payload identifying the sync job in scheduler callbacks.
 const SYNC_JOB: &str = "like-sync";
+/// Payload identifying the single bounded retry after a transient malformed response.
+const SYNC_RETRY_JOB: &str = "like-sync-retry";
+/// Delay before that retry, in seconds. One retry per scheduled pass gives the ListenBrainz
+/// gateway time to recover without hammering it during an outage.
+const SYNC_RETRY_DELAY_SECS: i32 = 60;
 /// Soft wall-clock budget for one `nd_scheduler_callback` pass so work stops cleanly before
 /// Navidrome's 30 s hard call kill and never starves subsequent passes or cuts off a batch mid-write.
 const SCHEDULER_SOFT_BUDGET_MS: i64 = 22_000;
@@ -83,7 +88,23 @@ impl InitProvider for SyncPlugin {
 impl CallbackProvider for SyncPlugin {
     fn on_callback(&self, req: SchedulerCallbackRequest) -> Result<(), SchedulerError> {
         if req.payload == SYNC_JOB {
-            run_sync();
+            if run_sync() {
+                if let Err(e) = scheduler::schedule_one_time(
+                    SYNC_RETRY_DELAY_SECS,
+                    SYNC_RETRY_JOB,
+                    "",
+                ) {
+                    warn!("ListenBrainz sync: could not schedule transient retry: {e}");
+                } else {
+                    info!(
+                        "ListenBrainz sync: retrying pass in {SYNC_RETRY_DELAY_SECS}s after a transient response"
+                    );
+                }
+            }
+        } else if req.payload == SYNC_RETRY_JOB {
+            // The retry never schedules another retry; the next cron tick takes over if the
+            // upstream is still returning malformed responses.
+            let _ = run_sync();
         } else if let Some(nd_username) = req.payload.strip_prefix(HISTORY_POLL_PREFIX) {
             resume_history_backfill(nd_username);
         }
@@ -204,15 +225,16 @@ fn read_int(key: &str, default: i64) -> i64 {
 }
 
 /// Runs one reconciliation pass for every linked user within the 30 s scheduler call budget.
-fn run_sync() {
+/// Returns true when an upstream JSON endpoint returned a transient malformed response.
+fn run_sync() -> bool {
     let Some(settings) = load_settings() else {
-        return;
+        return false;
     };
     let authorized: HashSet<String> = match users::get_users() {
         Ok(list) => list.into_iter().map(|user| user.user_name).collect(),
         Err(e) => {
             warn!("ListenBrainz sync: could not list assigned users: {e}");
-            return;
+            return false;
         }
     };
 
@@ -229,7 +251,7 @@ fn run_sync() {
     );
 
     let lb_enabled = settings.sync_inbound || settings.sync_outbound;
-    let mut api_called = false;
+    let mut api = ApiState::default();
     let mut lb_stopped = false;
     let mut cb_stopped = false;
     for link in &settings.links {
@@ -250,7 +272,7 @@ fn run_sync() {
         let lb_username = if lb_stopped || !need_lb_username {
             None
         } else {
-            match resolve_lb_username(&link.token, settings.request_delay_ms, &mut api_called) {
+            match resolve_lb_username(&link.token, settings.request_delay_ms, &mut api) {
                 Ok((lb_username, exhausted)) => {
                     if lb_username.is_none() {
                         warn!(
@@ -269,6 +291,13 @@ fn run_sync() {
                     lb_stopped = true;
                     None
                 }
+                Err(Stop::Transient(message)) => {
+                    warn!(
+                        "ListenBrainz sync: transient token validation error for '{}': {message}",
+                        link.nd_username
+                    );
+                    None
+                }
                 Err(Stop::Fatal(message)) => {
                     warn!(
                         "ListenBrainz sync: token validation failed for '{}': {message}",
@@ -280,7 +309,7 @@ fn run_sync() {
         };
         if !lb_stopped && lb_enabled {
             if let Some(lb_username) = lb_username.as_deref() {
-                if sync_user(&settings, link, lb_username, &mut api_called, deadline_ms) {
+                if sync_user(&settings, link, lb_username, &mut api, deadline_ms) {
                     lb_stopped = true;
                 }
             }
@@ -290,7 +319,7 @@ fn run_sync() {
                 &settings,
                 link,
                 lb_username.as_deref(),
-                &mut api_called,
+                &mut api,
                 deadline_ms,
             ) {
                 lb_stopped = true;
@@ -303,7 +332,7 @@ fn run_sync() {
                 link,
                 lb_username.as_deref(),
                 settings.max_per_run,
-                &mut api_called,
+                &mut api,
                 deadline_ms,
             )
         {
@@ -316,4 +345,5 @@ fn run_sync() {
         }
     }
     info!("Sync complete");
+    api.transient_seen()
 }

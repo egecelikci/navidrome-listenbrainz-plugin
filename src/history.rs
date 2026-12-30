@@ -26,8 +26,8 @@ use zip::ZipArchive;
 use crate::http::{
     api_get, deadline_reached, hex_encode, is_valid_mbid, log_rate_limit, month_bounds_unix,
     now_unix_ms, now_unix_secs, parse_iso8601_utc, percent_encode, rate_limit_exhausted,
-    send_request, sleep_ms, stream_header_value, subsonic_call_ok, subsonic_ok, Stop, LB_ROOT,
-    USER_AGENT,
+    parse_json, send_request, sleep_ms, stream_header_value, subsonic_call_ok, subsonic_ok,
+    ApiState, Stop, LB_ROOT, USER_AGENT,
 };
 use crate::{load_settings, Settings, UserLink};
 
@@ -343,7 +343,7 @@ pub(crate) fn sync_history_for_user(
     settings: &Settings,
     link: &UserLink,
     lb_username: Option<&str>,
-    api_called: &mut bool,
+    api: &mut ApiState,
     deadline_ms: i64,
 ) -> bool {
     let state = match load_history_state(&link.nd_username) {
@@ -373,7 +373,7 @@ pub(crate) fn sync_history_for_user(
     if deadline_reached(deadline_ms) {
         return false;
     }
-    sync_history_incremental(settings, link, lb_username, state, api_called, deadline_ms)
+    sync_history_incremental(settings, link, lb_username, state, api, deadline_ms)
 }
 
 /// Resumes a user's initial backfill after a one-time export-poll timer fires.
@@ -501,9 +501,8 @@ pub(crate) fn run_history_backfill_task(nd_username: &str) -> String {
         return "backfill already done".to_string();
     }
 
-    let mut api_called = false;
-    let (export_id, zip_path) = match acquire_export_zip(&settings, link, &mut state, &mut api_called)
-    {
+    let mut api = ApiState::default();
+    let (export_id, zip_path) = match acquire_export_zip(&settings, link, &mut state, &mut api) {
         ExportAcquire::Ready {
             export_id,
             zip_path,
@@ -599,7 +598,7 @@ fn acquire_export_zip(
     settings: &Settings,
     link: &UserLink,
     state: &mut HistoryState,
-    api_called: &mut bool,
+    api: &mut ApiState,
 ) -> ExportAcquire {
     let mut chosen: Option<LbExport> = None;
 
@@ -607,7 +606,7 @@ fn acquire_export_zip(
         let initial_delay = state
             .export_poll_delay_sec
             .clamp(EXPORT_POLL_INITIAL_SECS, EXPORT_POLL_MAX_SECS);
-        match poll_export_until_ready(settings, link, state, export_id, initial_delay, api_called) {
+        match poll_export_until_ready(settings, link, state, export_id, initial_delay, api) {
             PollWaitResult::Completed(export) => {
                 if is_full_history_export(&export) {
                     chosen = Some(export);
@@ -641,7 +640,7 @@ fn acquire_export_zip(
     }
 
     if chosen.is_none() {
-        let exports = match list_lb_exports(&link.token, settings.request_delay_ms, api_called) {
+        let exports = match list_lb_exports(&link.token, settings.request_delay_ms, api) {
             Ok(exports) => exports,
             Err(message) => return ExportAcquire::Failed(message),
         };
@@ -663,7 +662,7 @@ fn acquire_export_zip(
                 state,
                 export_id,
                 EXPORT_POLL_INITIAL_SECS,
-                api_called,
+                api,
             ) {
                 PollWaitResult::Completed(export) => {
                     if is_full_history_export(&export) {
@@ -702,7 +701,7 @@ fn acquire_export_zip(
                     link.nd_username
                 );
                 let created =
-                    match request_lb_export(&link.token, settings.request_delay_ms, api_called) {
+                    match request_lb_export(&link.token, settings.request_delay_ms, api) {
                         Ok(export) => export,
                         Err(message) => return ExportAcquire::Failed(message),
                     };
@@ -713,7 +712,7 @@ fn acquire_export_zip(
                     state,
                     export_id,
                     EXPORT_POLL_INITIAL_SECS,
-                    api_called,
+                    api,
                 ) {
                     PollWaitResult::Completed(export) => chosen = Some(export),
                     PollWaitResult::Rescheduled(delay_secs) => {
@@ -773,7 +772,7 @@ fn acquire_export_zip(
         &tmp_full,
         &zip_full,
         settings.request_delay_ms,
-        api_called,
+        api,
     ) {
         return ExportAcquire::Failed(message);
     }
@@ -798,13 +797,13 @@ fn poll_export_until_ready(
     state: &mut HistoryState,
     export_id: i64,
     initial_delay_secs: i64,
-    api_called: &mut bool,
+    api: &mut ApiState,
 ) -> PollWaitResult {
     let mut delay_secs = initial_delay_secs.clamp(EXPORT_POLL_INITIAL_SECS, EXPORT_POLL_MAX_SECS);
     let mut consecutive_errors = 0usize;
 
     loop {
-        match fetch_lb_export(&link.token, export_id, settings.request_delay_ms, api_called) {
+        match fetch_lb_export(&link.token, export_id, settings.request_delay_ms, api) {
             PollStep::Export(export) => {
                 consecutive_errors = 0;
                 match export.status.as_str() {
@@ -886,23 +885,23 @@ fn next_export_poll_delay(current_secs: i64) -> i64 {
 fn list_lb_exports(
     token: &str,
     delay_ms: u64,
-    api_called: &mut bool,
+    api: &mut ApiState,
 ) -> Result<Vec<LbExport>, String> {
     let url = format!("{LB_ROOT}/export/list");
     let auth = format!("Token {token}");
-    let (body, _) = api_get(&url, Some(&auth), delay_ms, api_called).map_err(|stop| match stop {
+    let (body, _) = api_get(&url, Some(&auth), delay_ms, api).map_err(|stop| match stop {
         Stop::RateLimited => "rate limited while listing exports".to_string(),
+        Stop::Transient(msg) => format!("listing exports: {msg}"),
         Stop::Fatal(msg) => format!("listing exports: {msg}"),
     })?;
-    serde_json::from_str::<Vec<LbExport>>(&body)
-        .map_err(|e| format!("malformed /export/list response: {e}"))
+    parse_json(body.as_bytes(), "/export/list response", api)
 }
 
 /// Requests a new full-history export (`POST /1/export/` with JSON body `{}`).
 fn request_lb_export(
     token: &str,
     delay_ms: u64,
-    api_called: &mut bool,
+    api: &mut ApiState,
 ) -> Result<LbExport, String> {
     let url = format!("{LB_ROOT}/export/");
     let auth = format!("Token {token}");
@@ -912,7 +911,7 @@ fn request_lb_export(
         Some(&auth),
         Some(b"{}".to_vec()),
         delay_ms,
-        api_called,
+        api,
     )
     .map_err(|e| format!("POST /export/ failed: {e}"))?;
 
@@ -923,10 +922,8 @@ fn request_lb_export(
     if !(200..300).contains(&response.status_code) {
         return Err(format!("POST /export/ returned HTTP {}", response.status_code));
     }
-    let body = String::from_utf8(response.body)
-        .map_err(|e| format!("invalid UTF-8 from POST /export/: {e}"))?;
-    serde_json::from_str::<LbExport>(&body)
-        .map_err(|e| format!("malformed POST /export/ response: {e}"))
+    let context = "POST /export/ response";
+    parse_json(&response.body, context, api)
 }
 
 /// Polls one ListenBrainz export job, classifying gateway HTML blips and 429/5xx as transient.
@@ -934,11 +931,11 @@ fn fetch_lb_export(
     token: &str,
     export_id: i64,
     delay_ms: u64,
-    api_called: &mut bool,
+    api: &mut ApiState,
 ) -> PollStep {
     let url = format!("{LB_ROOT}/export/{export_id}");
     let auth = format!("Token {token}");
-    let response = match send_request("GET", &url, Some(&auth), None, delay_ms, api_called) {
+    let response = match send_request("GET", &url, Some(&auth), None, delay_ms, api) {
         Ok(resp) => resp,
         Err(e) => return PollStep::Transient(e),
     };
@@ -982,12 +979,9 @@ fn stream_export_download(
     tmp_full: &str,
     zip_full: &str,
     delay_ms: u64,
-    api_called: &mut bool,
+    api: &mut ApiState,
 ) -> Result<(), String> {
-    if *api_called {
-        sleep_ms(delay_ms);
-    }
-    *api_called = true;
+    api.mark_called(delay_ms);
 
     let mut headers = HashMap::new();
     headers.insert("Authorization".to_string(), vec![format!("Token {token}")]);
@@ -1556,7 +1550,7 @@ fn sync_history_incremental(
     link: &UserLink,
     lb_username: &str,
     mut state: HistoryState,
-    api_called: &mut bool,
+    api: &mut ApiState,
     deadline_ms: i64,
 ) -> bool {
     match acquire_incremental_lease(&link.nd_username, now_unix_secs()) {
@@ -1594,11 +1588,18 @@ fn sync_history_incremental(
         );
         let auth = format!("Token {}", link.token);
         let (body, exhausted) =
-            match api_get(&url, Some(&auth), settings.request_delay_ms, api_called) {
+            match api_get(&url, Some(&auth), settings.request_delay_ms, api) {
                 Ok(page) => page,
                 Err(Stop::RateLimited) => {
                     warn!("Play-history sync: incremental catch-up pausing (rate limited or server error)");
                     rate_limited = true;
+                    break;
+                }
+                Err(Stop::Transient(message)) => {
+                    warn!(
+                        "Play-history sync: incremental catch-up pausing on transient response for '{}': {message}",
+                        link.nd_username
+                    );
                     break;
                 }
                 Err(Stop::Fatal(message)) => {
@@ -1609,10 +1610,10 @@ fn sync_history_incremental(
                     break;
                 }
             };
-        let envelope: ListensEnvelope = match serde_json::from_str(&body) {
+        let envelope: ListensEnvelope = match parse_json(body.as_bytes(), "/listens page", api) {
             Ok(envelope) => envelope,
-            Err(e) => {
-                warn!("Play-history sync: malformed /listens page: {e}");
+            Err(message) => {
+                warn!("Play-history sync: {message}");
                 break;
             }
         };
