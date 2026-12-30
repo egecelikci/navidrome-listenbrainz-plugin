@@ -44,6 +44,18 @@ Then:
 2. Add a user link: Navidrome username and ListenBrainz token.
 3. Leave `dry_run` on for the first pass, review the log, and — if you enabled `sync_history` — switch **Scrobbling OFF** for every linked user's `navidrome-listenbrainz-plugin []` player in Navidrome **Settings → Players** before turning `dry_run` off.
 
+## Verify
+
+Each release includes an SSH signature (`navidrome-listenbrainz-plugin.ndp.sig`).
+Download `allowed_signers` and `allowed_signers.sig` from [ege.celikci.me/keys](https://ege.celikci.me/keys/), then verify the signers file and the plugin archive:
+
+```sh
+ssh-keygen -Y verify -f allowed_signers -I ege@celikci.me -n "allowed signers" -s allowed_signers.sig < allowed_signers
+ssh-keygen -Y verify -f allowed_signers -I egecelikci -n file -s navidrome-listenbrainz-plugin.ndp.sig < navidrome-listenbrainz-plugin.ndp
+```
+
+When verifying an older release signed with a rotated key, pass `-O verify-time=YYYYMMDDHHMMSSZ` set to the release timestamp.
+
 ## Configuration
 
 | key | default | description |
