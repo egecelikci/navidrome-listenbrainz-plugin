@@ -47,11 +47,11 @@ Then:
 ## Verify
 
 Each release includes an SSH signature (`navidrome-listenbrainz-plugin.ndp.sig`).
-Download `allowed_signers` and `allowed_signers.sig` from [ege.celikci.me/keys](https://ege.celikci.me/keys/), then verify the signers file and the plugin archive:
+Download [`allowed_signers`](https://ege.celikci.me/allowed_signers) and [`allowed_signers.sig`](https://ege.celikci.me/allowed_signers.sig) (key fingerprints are listed on [ege.celikci.me/keys/#signing](https://ege.celikci.me/keys/#signing)), then verify the signers file and the plugin archive:
 
 ```sh
 ssh-keygen -Y verify -f allowed_signers -I ege@celikci.me -n "allowed signers" -s allowed_signers.sig < allowed_signers
-ssh-keygen -Y verify -f allowed_signers -I egecelikci -n file -s navidrome-listenbrainz-plugin.ndp.sig < navidrome-listenbrainz-plugin.ndp
+ssh-keygen -Y verify -f allowed_signers -I ege@celikci.me -n file -s navidrome-listenbrainz-plugin.ndp.sig < navidrome-listenbrainz-plugin.ndp
 ```
 
 When verifying an older release signed with a rotated key, pass `-O verify-time=YYYYMMDDHHMMSSZ` set to the release timestamp.
