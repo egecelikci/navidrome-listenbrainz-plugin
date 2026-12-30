@@ -183,7 +183,7 @@ dependencies = [
 [[package]]
 name = "nd-pdk"
 version = "0.1.0"
-source = "git+https://github.com/navidrome/navidrome?rev=b2debbb31c4c75cfede0c9f757c1abd03de476d4#b2debbb31c4c75cfede0c9f757c1abd03de476d4"
+source = "git+https://github.com/navidrome/navidrome?rev=759695ae53a36c004b48eb7ba3ddc2b87765c092#759695ae53a36c004b48eb7ba3ddc2b87765c092"
 dependencies = [
  "extism-pdk",
  "nd-pdk-capabilities",
@@ -196,7 +196,7 @@ dependencies = [
 [[package]]
 name = "nd-pdk-capabilities"
 version = "0.1.0"
-source = "git+https://github.com/navidrome/navidrome?rev=b2debbb31c4c75cfede0c9f757c1abd03de476d4#b2debbb31c4c75cfede0c9f757c1abd03de476d4"
+source = "git+https://github.com/navidrome/navidrome?rev=759695ae53a36c004b48eb7ba3ddc2b87765c092#759695ae53a36c004b48eb7ba3ddc2b87765c092"
 dependencies = [
  "base64",
  "extism-pdk",
@@ -208,7 +208,7 @@ dependencies = [
 [[package]]
 name = "nd-pdk-host"
 version = "0.1.0"
-source = "git+https://github.com/navidrome/navidrome?rev=b2debbb31c4c75cfede0c9f757c1abd03de476d4#b2debbb31c4c75cfede0c9f757c1abd03de476d4"
+source = "git+https://github.com/navidrome/navidrome?rev=759695ae53a36c004b48eb7ba3ddc2b87765c092#759695ae53a36c004b48eb7ba3ddc2b87765c092"
 dependencies = [
  "base64",
  "extism-pdk",
@@ -220,7 +220,7 @@ dependencies = [
 [[package]]
 name = "nd-pdk-types"
 version = "0.1.0"
-source = "git+https://github.com/navidrome/navidrome?rev=b2debbb31c4c75cfede0c9f757c1abd03de476d4#b2debbb31c4c75cfede0c9f757c1abd03de476d4"
+source = "git+https://github.com/navidrome/navidrome?rev=759695ae53a36c004b48eb7ba3ddc2b87765c092#759695ae53a36c004b48eb7ba3ddc2b87765c092"
 dependencies = [
  "base64",
  "extism-pdk",

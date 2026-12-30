@@ -66,7 +66,7 @@ Tracking which ratings have already been applied is keyed on the rating itself, 
     cargo build --release --target wasm32-wasip1
     zip -j navidrome-listenbrainz-plugin.ndp manifest.json target/wasm32-wasip1/release/plugin.wasm
 
-The `nd-pdk` dependency is fetched from the Navidrome repository, pinned to the commit for the v0.65.0 release ([b2debbb](https://github.com/navidrome/navidrome/commit/b2debbb31c4c75cfede0c9f757c1abd03de476d4)).
+The `nd-pdk` dependency is fetched from the Navidrome repository, pinned to the commit for the v0.66.0 release ([759695a](https://github.com/navidrome/navidrome/commit/759695ae53a36c004b48eb7ba3ddc2b87765c092)).
 
 ## Notes
 
