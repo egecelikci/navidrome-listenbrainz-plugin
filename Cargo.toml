@@ -1,6 +1,6 @@
 [package]
 name = "navidrome-listenbrainz-plugin"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 description = "Two-way loved-track sync and opt-in play-history sync with ListenBrainz, plus rating sync from CritiqueBrainz"
 authors = ["egecelikci"]
