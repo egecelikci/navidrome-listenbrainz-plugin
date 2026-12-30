@@ -36,13 +36,13 @@ Each Navidrome user is linked to a ListenBrainz account by token. The ListenBrai
 
 ## Install
 
-Download `navidrome-listenbrainz-plugin.ndp` from the latest release and put it in your Navidrome plugins folder (`DataFolder/plugins`), then rescan plugins from the Plugins page in the UI. See the [Navidrome plugin docs](https://www.navidrome.org/docs/usage/features/plugins/#installing-plugins) for details.
+Follow the [Navidrome plugin installation guide](https://www.navidrome.org/docs/usage/features/plugins/#installing-plugins) to install `navidrome-listenbrainz-plugin.ndp` from the latest release.
 
 Then:
 
 1. Enable the plugin and assign the user(s) it may act for.
 2. Add a user link: Navidrome username and ListenBrainz token.
-3. Leave `dry_run` on for the first pass, review the log, and — if you enabled `sync_history` — switch **Scrobbling OFF** for `navidrome-listenbrainz-plugin []` in Navidrome **Settings → Players** before turning `dry_run` off.
+3. Leave `dry_run` on for the first pass, review the log, and — if you enabled `sync_history` — switch **Scrobbling OFF** for every linked user's `navidrome-listenbrainz-plugin []` player in Navidrome **Settings → Players** before turning `dry_run` off.
 
 ## Configuration
 
@@ -84,7 +84,10 @@ The `nd-pdk` dependency is fetched from the Navidrome repository, pinned to the 
 
 Sync is keyed on MusicBrainz IDs. A love or rating with no local match is retried on later passes, and play-history sync never caches library misses permanently (so any interrupted/resumed backfill or incremental lookback resolves newly added tracks). Nothing is ever un-favorited, un-loved, or left unrated. The one exception is a copied rating, which overwrites a hand-set Navidrome rating for that item.
 
-Play-history deduplication checks both the plugin's private SQLite database (`history_fingerprints`) and Navidrome's existing scrobble history (`ScrobbleRetriever`, within ±5 seconds by track ID or recording MBID) so plays that originated in Navidrome are not double-counted. Ongoing incremental catch-up re-reads a 24-hour lookback window before the watermark so offline scrobbles and newly mapped recordings are not missed, and uses a short SQLite lease to prevent overlapping scheduled passes from double-counting. If a very large initial backfill exceeds Navidrome's 1-hour default `Plugins.MaxTaskDuration`, the plugin commits fingerprints after every batch and resumes from SQLite on the next pass without duplicating already-imported plays.
+Play-history deduplication checks both the plugin's private SQLite database (`history_fingerprints`) and Navidrome's existing scrobble history (`ScrobbleRetriever`, within ±5 seconds by track ID or recording MBID) so plays that originated in Navidrome are not double-counted.
+Ongoing incremental catch-up re-reads a 24-hour lookback window before the watermark so offline scrobbles and newly mapped recordings are not missed, and uses a short SQLite lease to prevent overlapping scheduled passes from double-counting.
+If a very large initial backfill exceeds Navidrome's 1-hour default `Plugins.MaxTaskDuration`, the plugin commits fingerprints after every batch and resumes from SQLite on the next pass without duplicating already-imported plays.
+Note two deduplication limits: plays recorded on Navidrome before v0.55.0 (when Navidrome added per-play timestamp rows to its `scrobbles` table) only exist as aggregate `play_count` totals and are invisible to `ScrobbleRetriever`, so importing ListenBrainz history from that pre-v0.55.0 period will add to those older counts; likewise, plays submitted separately to ListenBrainz and Navidrome more than 5 seconds apart (for example track start vs track end) are treated as distinct plays.
 
 One CritiqueBrainz entity can cover several local items: a release group may hold multiple releases. Every one of them receives the same rating or Favorite, up to 50 per entity.
 
