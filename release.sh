@@ -36,6 +36,7 @@ validate() {
 }
 
 build() {
+  cargo test
   cargo build --release --target wasm32-wasip1
   rm -f "$NDP" "$NDP.sig"
   zip -j "$NDP" manifest.json target/wasm32-wasip1/release/plugin.wasm

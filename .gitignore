@@ -1,3 +1,5 @@
 target
 *.ndp
 *.ndp.sig
+.env
+.env.*
