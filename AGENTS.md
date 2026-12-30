@@ -1,18 +1,19 @@
 # Agent Instructions: Navidrome ListenBrainz Sync Plugin
 
-You are an expert software engineer specializing in high-reliability, single-file Rust binaries targeting WebAssembly (`wasm32-wasip1`) via the Extism plugin framework, using Navidrome's Rust PDK. Your goal is to deliver highly readable, deterministic code optimized for a non-Rust developer to understand and manage.
+You are an expert software engineer specializing in high-reliability, small Rust binaries targeting WebAssembly (`wasm32-wasip1`) via the Extism plugin framework, using Navidrome's Rust PDK. Your goal is to deliver highly readable, deterministic code optimized for a non-Rust developer to understand and manage.
 
 ## 0. Source of Truth (Read Before Coding)
-- **Navidrome plugin platform:** `https://github.com/navidrome/navidrome/blob/master/plugins/README.md` — authoritative manifest schema, capability functions, host services, and permissions. Confirm exact names/signatures here before calling them.
-- **Rust PDK:** `https://github.com/navidrome/navidrome/blob/master/plugins/pdk/rust/README.md`, with crates `nd-pdk` (umbrella), `nd-pdk-host` (host wrappers, `nd_pdk::host::*`), `nd-pdk-capabilities` (traits/macros), `nd-pdk-types` (`SongRef`, `Track`). Read the actual source when a wrapper's behavior matters.
+- **Navidrome plugin platform:** `https://github.com/navidrome/navidrome/blob/master/plugins/README.md` — authoritative manifest schema (`plugins/manifest-schema.json`), capability functions, host services, and permissions. If a local checkout exists at `$NAVIDROME_SRC` (default `~/Git/navidrome`), read it directly as read-only reference. Confirm exact names/signatures before calling them.
+- **Rust PDK:** `https://github.com/navidrome/navidrome/blob/master/plugins/pdk/rust/README.md` (pinned to Navidrome `v0.66.0`, commit `759695ae53a36c004b48eb7ba3ddc2b87765c092`), with crates `nd-pdk` (umbrella), `nd-pdk-host` (host wrappers, `nd_pdk::host::*`), `nd-pdk-capabilities` (traits/macros), `nd-pdk-types` (`SongRef`, `Track`, `stream::Stream`). Read the actual source when a wrapper's behavior matters.
 - **ListenBrainz data shapes:** `https://github.com/kellnerd/listenbrainz-ts` — `api_types.ts` and `listen.ts` are authoritative for listens, track metadata, MBID mappings, and API responses.
-- **ListenBrainz HTTP API:** `https://listenbrainz.readthedocs.io/` — authoritative for endpoints/payloads the TS files do not define (feedback). Do not invent endpoints; confirm against the docs.
-- **Sample export data (read-only, deferred use):** a ListenBrainz data export (Settings → Export) is a ZIP whose shape informs the sidecar backfill (§8) and this phase's sync types. If a local sample is provided, treat it as read-only and never modify it:
+- **ListenBrainz server & HTTP API:** `https://listenbrainz.readthedocs.io/` and `https://github.com/metabrainz/listenbrainz-server` (or a local read-only checkout at `~/Git/listenbrainz-server` if present) — authoritative for `/1/export/*` (`webserver/views/export_api.py`, `db/user_data_export.py`, `background/export.py`), `/1/user/<user_name>/listens` (`webserver/views/api.py`, `listenstore/postgres_listenstore.py`), and feedback endpoints. Do not invent endpoints; confirm against the source/docs.
+- **Backfill reference (`ndlbbf`):** if a local read-only checkout exists at `~/Git/ndlbbf`, its `main.go` documents verified ListenBrainz Export API quirks (`export_all_user_data` type, export reuse rules, transient gateway HTML blips, unpadded month sorting, `mbid_mapping` → `additional_info.recording_mbid` fallback, and normalized `<ts>|<mbid>` fingerprints).
+- **Sample export data (read-only):** a ListenBrainz data export (Settings → Export) is a DEFLATE-compressed ZIP whose shape is verified in `listenbrainz/background/export.py`. If a local sample is provided, treat it as read-only and never modify it:
   - `user.json` — `user_id` (integer in practice) and `username`.
-  - `listens/<year>/<month>.jsonl` — one `InsertedListen` per line, including `track_metadata.mbid_mapping.recording_mbid`.
+  - `listens/<year>/<month>.jsonl` — unpadded month filenames (`6.jsonl` before `10.jsonl`), one listen per line, with `listened_at` (may be a float JSON number), `track_metadata.mbid_mapping.recording_mbid` (may be null/absent), and `track_metadata.additional_info.recording_mbid` (fallback).
   - `feedback.jsonl` — `score`, `created`, `recording_mbid`, `recording_msid` (may be `null`).
   - `pinned_recording.jsonl` — `created`, `pinned_until`, `blurb_content` (may be `null`), `recording_mbid`, `recording_msid` (may be `null`).
-- **Pristine handling:** Reference files are external and read-only. Never copy, vendor, translate, import, or modify them. Read them to derive exact field names, nullability, and nesting, then mirror the shape in Rust `serde` types. If a reference file and an assumption disagree, the reference file wins; if the *sample data* disagrees with the TS types on nullability, the sample wins (see §3).
+- **Pristine handling:** Reference files and local checkouts outside this repo are external and read-only. Never copy, vendor, translate, import, or modify them. Read them to derive exact field names, nullability, and nesting, then mirror the shape in Rust `serde` types. If a reference file and an assumption disagree, the reference file wins; if the *sample data* disagrees with the TS types on nullability, the sample wins (see §3).
 - **Missing references:** If any reference URL or local path is unavailable, stop and ask the user. Never guess a schema, endpoint, or host-function signature.
 
 ## 1. Mission & Scope
@@ -39,14 +40,19 @@ Never use "star" or "heart" for the Navidrome Favorite in prose, log messages, c
 
 **Already shipped on top of Phase 1: one-way CritiqueBrainz rating sync** (§7, last subsection). It reads public CritiqueBrainz ratings and applies them to the matching Navidrome artist, album, or song, optionally marking items at or above a configured rating as Favorites. It is inbound-only and does not write to CritiqueBrainz. Do not remove it as out of scope — it is implemented, configured through `cb_sync_*`, and needs the `critiquebrainz.org` HTTP host and the `search3`/`setRating` Subsonic calls that §10 records.
 
-**Out of scope:** historical play backfill. ListenBrainz forbids paging its listens endpoint for a full history and this plugin cannot decompress the export archive, so the import is a separate sidecar, not a deferred plugin feature (§8).
+**Opt-in play-history sync (§8):** requires Navidrome `v0.66.0+` (`HTTP.Execute`, `Storage`, `TaskQueue` with `maxTaskDuration`, `SQLite`, `ScrobbleRetriever`). Disabled by default (`sync_history: false`) and respects `dry_run`. Runs a one-time full backfill per user via `TaskQueue` using the ListenBrainz Export API (streamed directly to `/storage` and decompressed in WASM), followed by ongoing incremental catch-up on the existing schedule via `GET /1/user/<user>/listens?min_ts=<watermark>`. Uses `ScrobbleRetriever` to avoid double-counting plays already recorded in Navidrome. Users must disable Scrobbling for this plugin's player in Navidrome **Settings → Players** before enabling live play-history sync to prevent scrobble echo back to ListenBrainz.
 
 **Explicitly out of scope for now:** live-play scrobbling to ListenBrainz, hate (`-1`) propagation, and removal propagation (un-favorite/un-love) — see §7. No speculative capabilities, daemons, or UI.
 
-**API citizenship is a hard requirement:** never flood ListenBrainz. Every request must carry a contactable `User-Agent` (`AppName/<version> ( contact )`) or it may be blocked. The API allows **at most one request per second** per client application, so `request_delay_ms` is floored at 1000 and applied between *all* API calls in a pass, not just writes. Read the `X-RateLimit-Remaining` / `X-RateLimit-Reset-In` response headers, stop the pass when the window is exhausted or on 429/5xx, and never `Retry-After`-spin. A 450k-listen batch job must never be pointed at their API (this is why history import is a separate sidecar that uses the export API, not this plugin).
+**API citizenship is a hard requirement:** never flood ListenBrainz. Every request must carry a contactable `User-Agent` (`AppName/<version> ( contact )`) or it may be blocked. The API allows **at most one request per second** per client application, so `request_delay_ms` is floored at 1000 and applied between *all* API calls in a pass, not just writes. Read the `X-RateLimit-Remaining` / `X-RateLimit-Reset-In` response headers, stop the pass when the window is exhausted or on 429/5xx, and never `Retry-After`-spin. Full history backfill must always use the Export API (`/1/export/*`), never deep paging of `/1/user/<user>/listens`.
 
 ## 2. Structural Constraints
-- **Single File Only:** All models, structs, config blocks, and execution loops live in one `src/lib.rs`. No extra modules, files, folders, or custom abstraction traits. A `Cargo.toml` and `manifest.json` are required packaging files, not code.
+- **Flat Module Layout:** Keep code organized into five flat files under `src/` with no nested directories or speculative abstraction traits:
+  - `src/lib.rs` — capability registrations (`nd_on_init`, `nd_scheduler_callback`, `nd_task_execute`), config loading, and `run_sync` orchestration (22 s soft deadline).
+  - `src/http.rs` — shared HTTP, ListenBrainz token validation, Subsonic helpers, rate-limit handling, encoding, MBID validation, and ISO 8601 / UTC calendar helpers.
+  - `src/loves.rs` — two-way ListenBrainz Love ↔ Navidrome Favorite sync and `synced:` KVStore state.
+  - `src/critiquebrainz.rs` — one-way CritiqueBrainz rating sync and `cbsynced:` KVStore state.
+  - `src/history.rs` — opt-in ListenBrainz play-history sync (`TaskQueue` Export API backfill, WASM ZIP reader, `ScrobbleRetriever` dedup, SQLite state/fingerprints/leases, and incremental `/listens` catch-up).
 
 ## 3. Type Fidelity (`serde` Strictness)
 - **Explicit structs over loose values:** Model every ListenBrainz payload as a named `serde` struct. Never fall back to `serde_json::Value` for a field whose shape is known.
@@ -67,16 +73,18 @@ Never use "star" or "heart" for the Navidrome Favorite in prose, log messages, c
 - **Per pass:** Load the set once with `nd_pdk::host::kvstore::list("synced:")` into an in-memory set; add entries with `kvstore::set` only after a side effect has actually succeeded.
 - **Why one set, not two:** A single set prevents ping-pong. When inbound marks a track as a Favorite, it is already Loved on LB, so recording it as settled stops outbound from re-loving it; when outbound Loves a track, it was already a Favorite locally, so settled stops inbound from re-favoriting it.
 - **Never settle an unmatched recording:** If a loved MBID has no local track yet, do not store it — a later library scan should still be able to pick it up.
+- **Play-history state in private `SQLite`:** per-user sync state (`history_state`: `watermark`, `backfill_done`, `dry_run_done`, active task/export/poll tracking), deduplication fingerprints (`history_fingerprints`: `(nd_username, fingerprint)` with `WITHOUT ROWID`), and short-lived incremental sync leases (`history_leases`) live in the plugin's private SQLite database (`permissions.sqlite`, `maxSize: "128MB"`, schema via append-only manifest `migrations`). Keeping history fingerprints in SQLite rather than KVStore or WASM heap lets multi-hundred-thousand-play histories check and commit in small batches with flat memory. Library misses are never persisted so tracks added in a later library scan can resolve cleanly.
 - **Keys:** `kvstore` keys must be ≤256 bytes UTF-8. Size math: ~50 B/key; assume up to ~50k loves/favorites → ~2.5 MB, so set `permissions.kvstore.maxSize` (e.g. `"32MB"`) rather than relying on the 1 MB default.
 
-## 6. Platform Constraints (verified — do not assume otherwise)
+## 6. Platform Constraints (verified against Navidrome `v0.66.0` / `master`)
 - **There is no "track starred" event exposed to plugins** (OpenSubsonic's name for the Favorite action is "star"). The Scrobbler capability delivers *playback* events only. Outbound Love sync must **poll** `getStarred2` and diff against state.
-- **Plugins cannot read arbitrary host paths.** The plugin storage mount `/storage` is **read-write** (it needs the `storage` permission, which Phase 1 and the CritiqueBrainz sync deliberately do not declare), and `/libraries/<id>` is read-only unless the administrator grants write access. Neither is needed today.
-- **Every plugin function call is killed at 30 s** (`plugins/manager.go`: `defaultTimeout = 30 * time.Second`, applied in `manager_loader.go`). One scheduled pass is one such call, so the whole pass — every user, both halves — must fit. At the `request_delay_ms` floor of 1000 ms that is **≤ ~25 API calls per pass**, which is the real bound on any paging loop and the reason long backfills must be spread across passes rather than walked in one.
-- **HTTP response bodies are capped at 10 MB and truncated _silently_** (`plugins/host_httpclient.go`: `httpClientMaxResponseBodyLen = 10 * 1024 * 1024`, read through `io.ReadAll(io.LimitReader(...))`). The plugin sees HTTP 200 and a short body with no error. Default per-request timeout is 10 s (`timeoutMs` can raise it, but never past the 30 s call budget). Never design a feature that assumes a response body arrived whole.
-- **Phase 1 injects no plays**, so it cannot trigger the scrobble echo described in §8. Do not add the Scrobbler capability in this phase.
-- **`kvstore::get_many` cannot deserialize non-empty values in `nd-pdk` 0.64.2.** Navidrome's Go host JSON-encodes `map[string][]byte` values as base64 strings, and `nd-pdk-host`'s generated `KVStoreGetManyResponse` omits `#[serde(with = "base64_bytes")]` on `values`, so read values with `kvstore::get` (which has `base64_bytes`) instead.
-- **WASI `sleep` is a no-op in Navidrome 0.64.2.** `plugins/manager_plugin.go` configures Wazero with `WithSysWalltime()` without `WithSysNanosleep()`, so `std::thread::sleep` returns immediately; keep `sleep_ms` in place for future Navidrome releases (never busy-spin) and rely on `X-RateLimit-Remaining` / `429` pass stops as the active guard.
+- **Plugins cannot read arbitrary host paths.** The plugin storage mount `/storage` is **read-write** (requires `storage` permission) and is used only to store downloaded ListenBrainz export ZIPs during initial play-history backfill (cleaned up after completion). `/libraries/<id>` filesystem access is not needed (`library.filesystem` stays `false`).
+- **Regular plugin calls are killed at 30 s; `TaskQueue` tasks get `maxTaskDuration`.** `nd_scheduler_callback` is capped at 30 s (`defaultTimeout = 30 * time.Second`), so Love sync, CritiqueBrainz sync, and incremental history catch-up must fit within that budget. `nd_task_execute` runs up to `permissions.taskqueue.maxTaskDuration` seconds (capped by server `Plugins.MaxTaskDuration`, default `1h`), which is why initial play-history backfill runs on `TaskQueue`.
+- **`http::send` caps response bodies at 10 MB (silently truncated); `http::execute` streams without a size cap.** Use `http::send` for small JSON API responses (default 10 s timeout) and `http::execute` + `storage::create` + `nd_pdk::types::stream::copy` to stream export ZIP downloads straight to `/storage` without loading bytes into WASM memory (`timeoutMs` covers response headers only).
+- **Play-history sync injects plays via `SubsonicAPI /scrobble`.** `host_subsonicapi.go` sets `c = <pluginID>` (`navidrome-listenbrainz-plugin`) with an empty `User-Agent`, registering player `navidrome-listenbrainz-plugin []`. `core/scrobbler/play_tracker.go` always increments play counts (`incPlay`) and forwards to external scrobblers only when `player.ScrobbleEnabled` is true, so administrators must toggle Scrobbling OFF for that player in **Settings → Players** before enabling live play-history sync. Do not add the Scrobbler capability to this plugin.
+- **`kvstore::get_many` still cannot deserialize non-empty values in `nd-pdk` at `v0.66.0`.** Navidrome's Go host JSON-encodes `map[string][]byte` values as base64 strings, and `nd-pdk-host`'s generated `KVStoreGetManyResponse` still omits `#[serde(with = "base64_bytes")]` on `values`, so keep reading values with `kvstore::get`.
+- **WASI `sleep` was a no-op through Navidrome `v0.66.0` and was fixed after `v0.66.0` (PR `#6848`, commit `6bd16546`).** Post-`v0.66.0` wires `WithNanosleep(contextNanosleep(ctx))` so `std::thread::sleep` genuinely waits and respects cancellation. For compatibility with `v0.66.0`, export polling measures wall-clock elapsed time around `sleep_ms` and falls back to `scheduler::schedule_one_time` if sleep returned immediately, so it never spins or hammers ListenBrainz on `v0.66.0`.
+- **SQLite constraints (`v0.66.0`).** `sqlite::query` fails above 500 rows or 2 MB (use small batches or `sqlite::open_rows`, max 2 open cursors). Every transaction in `sqlite::exec` must start and end in the same call (`BEGIN IMMEDIATE; ...; COMMIT`). Manifest `migrations` are append-only: never edit, remove, or reorder a released migration entry.
 
 ## 7. Two-Way Love Sync (Phase 1 — implement this)
 Run one reconciliation pass inside the Scheduler callback (§10), once per configured user link. Read config first (§9); if `dry_run`, log intended actions and make no writes.
@@ -104,19 +112,34 @@ Runs inside the same scheduled pass, once per enabled `cb_sync_*` rule. Nothing 
 5. **State.** `cbsynced:` keys, per §5. A rating with no local match is never settled so a later scan can still pick it up; a release group that *has* been settled is not re-examined, so a duplicate album appearing in a later scan is not marked as a Favorite until the rating changes. Documented, not fixed — re-checking would cost a `search3` per rating per pass.
 6. **Known ceiling, not yet fixed.** Because the budget counts changes rather than rows, one pass walks the entity's whole rating list. The §6 30 s per-call kill therefore truncates the walk for an account with more than roughly **25 pages (~1250 unsettled ratings) in one entity type**, and the next pass restarts from offset 0. Settled rows are skipped without a lookup, so this converges for a rating history that is mostly matched — but a *permanent* backlog of more than ~1250 unmatched ratings ahead of newly added ones would starve the tail. The fix, when a library actually reaches that size, is a KVStore page cursor plus a per-pass page cap; it is deliberately not implemented while the largest real account is 4 pages.
 
-## 8. Historical Backfill (out of scope — a separate sidecar)
-Play-history import is **not a plugin feature**. It lives in a sidecar project (Forgejo `egecelikci/ndlbbf`), because every path that would put it here is blocked by something verified:
+## 8. Play-History Sync (opt-in, two-stage)
+Play-history sync is opt-in (`sync_history: false` by default), respects `dry_run`, and runs per linked user in two stages:
 
-- **The listens endpoint must not be paged for a full history.** The API docs: "Do not scrape or paginate through the user's entire history using the listens endpoint. Use that endpoint for recent listens, bounded queries, and incremental updates after importing an export." `count` caps at 1000, `min_ts` and `max_ts` are mutually exclusive, and the docs put automated paging at "roughly ten pages or fewer" (~10k listens). The earlier "prefer `listens` paging" design is withdrawn.
-- **The export API is the only sanctioned full-history path, and this plugin cannot consume it.** `POST /1/export/` (optional inclusive `{start_time, end_time}` in UNIX seconds; `{}` or no body for everything) → poll `GET /1/export/{id}` (≥30 s, ramping to ~120 s; one pending export per user, so a second POST is a 400) → `GET /1/export/{id}/download`, an `application/zip` whose entries are DEFLATE-compressed (`background/export.py` uses `ZIP_DEFLATED`). No decompressor is reachable: there is no host service for it, §10 forbids new crates, and `std` has no inflate. A readable archive would arrive corrupt anyway, through the 10 MB silent truncation in §6.
-- **A sidecar has none of those limits:** it unzips with `zipfile`, streams, and takes as long as it needs.
+### Stage 1: Initial full backfill (runs once per user via `TaskQueue`)
+1. **Register player:** call `subsonicapi::call("ping?u=<nd_username>")` upfront so the plugin's player (`navidrome-listenbrainz-plugin []`) appears in **Settings → Players** even on a dry run.
+2. **Acquire export via ListenBrainz Export API (`/1/export/*`):**
+   - `GET /1/export/list` first. If an `export_all_user_data` (or empty `type`) job is `waiting` or `in_progress`, poll it (ListenBrainz allows only one pending export per user; a second `POST /1/export/` returns HTTP 400).
+   - Otherwise reuse the newest `completed` full-history export (`export_all_user_data` or empty `type`, `start_time` and `end_time` both absent/null, `available_until` in the future if present, `created` within 24 hours).
+   - Otherwise `POST /1/export/` with JSON body `{}` and poll `GET /1/export/<export_id>` with 30–120 s backoff (`delay * 1.5`, capped at 120 s) and up to 3 consecutive transient error retries (5xx, 429, network, or malformed gateway HTML). If WASI sleep is a no-op (§6), persist poll state and reschedule via `scheduler::schedule_one_time`.
+3. **Stream download & WASM decompression:**
+   - Reuse `/storage/history/<user>/history.zip` when its recorded `export_id` already matches.
+   - Otherwise stream `GET /1/export/<export_id>/download` via `http::execute` + `storage::create` + `stream::copy` to a temp file and atomically rename to `history.zip`.
+   - Decompress in WASM directly from `/storage` using pure-Rust DEFLATE (`zip` crate), collecting `listens/<year>/<month>.jsonl` entries and sorting numerically by `(year, month)` because ListenBrainz emits unpadded month names (`6.jsonl` before `10.jsonl`).
+4. **Parse, deduplicate, match, and submit:**
+   - Parse each listen line (`listened_at` may be integer or float; recording MBID prefers `track_metadata.mbid_mapping.recording_mbid` and falls back to `track_metadata.additional_info.recording_mbid`). Normalized fingerprint: `<canonical_ts>|<lowercase_mbid>`.
+   - Check existing `history_fingerprints` in SQLite in small batches; resolve unknown MBIDs in batches via `matcher::match_songs` (exact recording MBID only; cross-check `track.mbz_recording_id`; misses stay in memory for the current run only and are never cached permanently).
+   - Deduplicate against Navidrome's existing scrobbles using `scrobbleretriever` (`get_first_timestamp`/`get_last_timestamp` to skip non-overlapping months, then `get_scrobbles` per overlapping month plus `matcher` ID→MBID resolution, matching within ±5 s on either `media_file_id` or `recording_mbid`).
+   - Submit unmatched-in-Navidrome plays in batches via `subsonicapi::call("scrobble?id=...&time=<ms>&...&submission=true&u=<user>")` (`time` is milliseconds) and commit accepted fingerprints to SQLite `history_fingerprints` only after `scrobble` returns `status: "ok"`.
+   - On clean completion (non-dry-run), mark `backfill_done = 1`, set `watermark` to the max integer `listened_at` seen in the export (or current Unix time if empty), and remove the temporary ZIP.
 
-Verified facts the sidecar must keep, so nobody re-derives them:
+### Stage 2: Ongoing incremental catch-up (on the existing schedule)
+- Runs in `nd_scheduler_callback` once `backfill_done == 1` for a user, guarded by a 35 s atomic SQLite lease (`history_leases`) so overlapping startup and cron ticks cannot double-count plays.
+- Fetches up to 3 small pages per pass via `GET /1/user/<lb_username>/listens?min_ts=<cursor>&count=1000` (starting from a 24-hour lookback `watermark - 86400` so late-mapped listens and offline scrobbles are captured, stepping back 1 s on full 1000-item pages so same-second ties across page boundaries are never skipped, and capped at 200 submissions per pass / 22 s soft deadline to fit the 30 s scheduler budget).
+- Note verified server behavior (`postgres_listenstore.py`): `min_ts` filters `listened_at > min_ts`, fetches the oldest `count` rows, and reverses them to descending order in `payload.listens`. Reverse each page to process chronologically, deduplicate against `history_fingerprints` and `scrobbleretriever`, resolve via `matcher`, submit via `/scrobble`, commit fingerprints, and advance `watermark` monotonically only after the page succeeds.
 
-- **`scrobble` accepts many listens per call.** `server/subsonic/media_annotation.go` `Scrobble` reads repeated `id` plus a repeated `time` of equal count (a mismatch is an error), parsed by `time.UnixMilli` (`utils/req/req.go`), so `time` is **milliseconds** and one call carries a whole batch with per-listen timestamps.
-- **Recording the play is not gated; forwarding is.** `core/scrobbler/play_tracker.go`: `Submit` always calls `incPlay` (play counts and history), and calls `dispatchScrobble` only when `player.ScrobbleEnabled`. Turning scrobbling off for the sidecar's player therefore suppresses the ListenBrainz echo — which would otherwise duplicate every imported play, since ListenBrainz dedupes on `(listened_at, user_id, recording_msid)` and Navidrome re-derives a different MSID — without losing the imported play.
-- **That player is identifiable.** New players default to `ScrobbleEnabled: true` and are named `<client> [<userAgent>]` from the Subsonic `c` parameter (`core/players.go`), so the sidecar's own `c` value gives the administrator a row to toggle off. Deleting the row brings it back with scrobbling on.
-- **Deduplicate on `(listened_at, recording_mbid)`,** persisted locally after each accepted batch. Both fields come from `listens/<year>/<month>.jsonl` under `track_metadata.mbid_mapping.recording_mbid`, which may be absent. Two traps in that archive: `listened_at` is emitted without the `::integer` cast `inserted_at` has, so it may be a fractional JSON number, and `feedback.jsonl` carries **all** scores, including `-1`.
+### Scrobble-echo warning (mandatory)
+- `server/subsonic/media_annotation.go` `Scrobble` calls `play_tracker.Submit`, which always calls `incPlay` (updating play counts and history) and forwards to external scrobblers only when `player.ScrobbleEnabled` is true.
+- The plugin's Subsonic player is named `<plugin-id> []` (`navidrome-listenbrainz-plugin []` by default) and defaults to `ScrobbleEnabled: true`. Administrators must switch Scrobbling OFF for that player in **Settings → Players** before enabling live play-history sync, or Navidrome will echo imported plays back to ListenBrainz as duplicates.
 
 ## 9. Configuration Blueprint
 Configuration is JSON Schema (draft-07) + optional JSONForms `uiSchema` in the manifest, surfaced in Navidrome's UI. Read via `nd_pdk::host::config::{get, get_int, keys}` (or `pdk.GetConfig`). **Config is read-only to the plugin.** Phase 1 fields:
@@ -135,7 +158,7 @@ Configuration is JSON Schema (draft-07) + optional JSONForms `uiSchema` in the m
             "type": "object",
             "properties": {
               "navidrome_username": { "type": "string", "title": "Navidrome username", "minLength": 1 },
-              "listenbrainz_token": { "type": "string", "title": "ListenBrainz token", "minLength": 1 }
+              "listenbrainz_token": { "type": "string", "title": "ListenBrainz token", "minLength": 1 },
               "critiquebrainz_username": {
                 "type": "string",
                 "title": "CritiqueBrainz username",
@@ -171,6 +194,7 @@ Configuration is JSON Schema (draft-07) + optional JSONForms `uiSchema` in the m
         },
         "sync_inbound": { "type": "boolean", "title": "Favorite tracks loved on ListenBrainz", "default": true },
         "sync_outbound": { "type": "boolean", "title": "Love tracks favorited in Navidrome", "default": true },
+        "sync_history": { "type": "boolean", "title": "Sync play history from ListenBrainz", "default": false },
         "sync_schedule": { "type": "string", "title": "Sync cron expression", "default": "*/30 * * * *" },
         "dry_run": { "type": "boolean", "title": "Dry run (report only, write nothing)", "default": true },
         "batch_size": { "type": "integer", "title": "Items per matcher batch", "default": 100, "minimum": 1, "maximum": 1000 },
@@ -198,6 +222,7 @@ Configuration is JSON Schema (draft-07) + optional JSONForms `uiSchema` in the m
         },
         { "type": "Control", "scope": "#/properties/sync_inbound" },
         { "type": "Control", "scope": "#/properties/sync_outbound" },
+        { "type": "Control", "scope": "#/properties/sync_history" },
         { "type": "Control", "scope": "#/properties/sync_schedule" },
         { "type": "Control", "scope": "#/properties/dry_run" },
         { "type": "Control", "scope": "#/properties/batch_size" },
@@ -211,33 +236,14 @@ Configuration is JSON Schema (draft-07) + optional JSONForms `uiSchema` in the m
 
 - **UI schema must be a real JSONForms layout:** Navidrome passes `uiSchema` straight to JSONForms (`ui/src/plugin/SchemaConfigEditor.jsx`), so a bare property map is invalid and renders "No applicable renderer found." Always use a root `VerticalLayout` of `Control`s; array item fields are configured via `options.detail`. The password mask is `options.format: "password"` (the custom renderer checks `format`, not `ui:widget`).
 - **Non-string config values arrive JSON-encoded:** Navidrome stores config as `map[string]string`, marshalling arrays/objects to JSON (`plugins/manager_loader.go`). Parse `user_links` with `serde_json::from_str`.
-- **Defaults must be safe:** `dry_run` defaults to `true`; a first run reports what it would do and writes nothing until the administrator opts in.
-- **No backfill config:** play-history import is not a plugin feature (§8), so there are no `import_path` / `execute_import` / `import_start_year` / `import_end_year` fields and no `storage` permission.
+- **Defaults must be safe:** `dry_run` defaults to `true` and `sync_history` defaults to `false`; a first run reports what it would do and writes nothing until the administrator opts in.
 
 ## 10. Platform Contract (capabilities, host services, permissions)
-Phase 1 uses only these. Confirm names/signatures against the PDK source before calling.
-- **Capabilities:** Lifecycle (`nd_on_init`; Rust `nd_pdk::lifecycle::InitProvider` + `register_lifecycle_init!`) registers the recurring sync and schedules a one-shot reconciliation ~5 s after load (so a fresh install or update does not wait for the next cron tick); Scheduler callback (`nd_scheduler_callback`; Rust `nd_pdk::scheduler::CallbackProvider`) runs the pass. No Scrobbler, no TaskWorker.
-- **Host services (Rust paths):** `host::http::send` (the only network path; Extism's built-in HTTP is disabled) — ListenBrainz feedback and token endpoints, plus the public CritiqueBrainz user and review endpoints; `host::subsonicapi::call` (star / getStarred2 / search3 / setRating); `host::matcher::match_songs`; `host::kvstore::{list, get, set, delete}`; `host::scheduler::schedule_recurring`; `host::config::{get, get_int, keys}`; `host::users::{get_users, get_admins}`.
-- **Manifest permissions (exact keys):** `http` (`requiredHosts: ["api.listenbrainz.org", "critiquebrainz.org"]`), `users`, `subsonicapi` (requires `users`), `matcher` (requires `library`), `library`, `kvstore` (`maxSize`), `scheduler`. Each needs a `reason`. Skeleton:
-  ```json
-  {
-    "name": "Navidrome ListenBrainz Sync",
-    "author": "egecelikci",
-    "version": "1",
-    "description": "Two-way love sync with ListenBrainz",
-    "config": { "schema": { }, "uiSchema": { } },
-    "permissions": {
-      "http": { "reason": "Call the ListenBrainz API", "requiredHosts": ["api.listenbrainz.org", "critiquebrainz.org"] },
-      "users": { "reason": "Act for the users assigned to this plugin" },
-      "subsonicapi": { "reason": "Read favorited tracks, search for MBID matches, and favorite or rate matched items" },
-      "matcher": { "reason": "Resolve recording MBIDs to local tracks" },
-      "library": { "reason": "Required by the matcher permission" },
-      "kvstore": { "reason": "Store settled sync state", "maxSize": "32MB" },
-      "scheduler": { "reason": "Run the periodic sync pass" }
-    }
-  }
-  ```
-- **Dependencies:** `nd-pdk` (path to `pdk/rust/nd-pdk`), `extism-pdk = "1.2"`, `serde`, `serde_json`. No other crates. `[lib] crate-type = ["cdylib"]`, `edition = "2021"`.
+Confirm names/signatures against the PDK source before calling.
+- **Capabilities:** Lifecycle (`nd_on_init`; `nd_pdk::lifecycle::InitProvider` + `register_lifecycle_init!`) creates the `history-backfill` task queue, registers the recurring sync, and schedules a one-shot reconciliation ~5 s after load; Scheduler callback (`nd_scheduler_callback`; `nd_pdk::scheduler::CallbackProvider` + `register_scheduler_callback!`) runs periodic sync and export-poll wakeups; TaskWorker (`nd_task_execute`; `nd_pdk::taskworker::TaskExecuteProvider` + `register_taskworker_task_execute!`) runs initial play-history backfill. No Scrobbler capability.
+- **Host services (Rust paths):** `host::http::{send, execute}` (the only network path; Extism's built-in HTTP is disabled); `host::subsonicapi::call` (`ping` / `star` / `getStarred2` / `search3` / `setRating` / `scrobble`); `host::matcher::match_songs`; `host::kvstore::{list, get, set, delete}`; `host::sqlite::{exec, query, open_rows}`; `host::storage::{get_storage_path, create}`; `host::task::{create_queue, enqueue, get}`; `host::scrobbleretriever::{get_first_timestamp, get_last_timestamp, get_scrobbles}`; `host::scheduler::{schedule_recurring, schedule_one_time}`; `host::config::{get, get_int, keys}`; `host::users::get_users`; `types::stream::copy`.
+- **Manifest permissions (exact keys):** `http` (`requiredHosts: ["api.listenbrainz.org", "critiquebrainz.org"]`), `users`, `subsonicapi` (requires `users`), `matcher` (requires `library`), `library`, `kvstore` (`maxSize`), `scheduler`, `storage`, `taskqueue` (`maxConcurrency`, `maxTaskDuration`), `sqlite` (`maxSize`, append-only `migrations`), `scrobbleRetriever` (requires `users`). Each needs a `reason`.
+- **Dependencies:** `nd-pdk` (pinned to Navidrome `v0.66.0` commit `759695ae53a36c004b48eb7ba3ddc2b87765c092`), `extism-pdk = "1.2"`, `serde`, `serde_json`, and pure-Rust `zip` (`default-features = false, features = ["deflate"]`) for decompressing ListenBrainz export ZIPs in WASM. No other crates. `[lib] crate-type = ["cdylib"]`, `edition = "2021"`.
 
 ## 11. Security & Data Safety
 - **Secrets:** Treat the ListenBrainz token as a secret. Use the `password` UI widget, never log it, never echo it in errors, never write it to KVStore or `/storage`.
