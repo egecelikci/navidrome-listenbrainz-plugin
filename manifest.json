@@ -2,7 +2,7 @@
   "name": "Navidrome ListenBrainz Sync",
   "author": "egecelikci",
   "version": "1.0.1",
-  "description": "Two-way loved-track sync with ListenBrainz and rating sync from CritiqueBrainz",
+  "description": "Two-way loved-track sync and opt-in play-history sync with ListenBrainz, plus rating sync from CritiqueBrainz",
   "website": "https://github.com/egecelikci/navidrome-listenbrainz-plugin",
   "config": {
     "schema": {
@@ -112,6 +112,12 @@
           "title": "Love tracks favorited in Navidrome",
           "default": true
         },
+        "sync_history": {
+          "type": "boolean",
+          "title": "Sync play history from ListenBrainz",
+          "description": "Opt-in. Imports your full ListenBrainz listen history once via the Export API, then catches up incrementally on the sync schedule. IMPORTANT: Before turning off dry_run, switch Scrobbling OFF for every linked user's 'navidrome-listenbrainz-plugin []' player in Navidrome Settings -> Players, or imported plays will be echoed back to ListenBrainz as duplicates.",
+          "default": false
+        },
         "sync_schedule": {
           "type": "string",
           "title": "Sync cron expression",
@@ -184,6 +190,10 @@
         },
         {
           "type": "Control",
+          "scope": "#/properties/sync_history"
+        },
+        {
+          "type": "Control",
           "scope": "#/properties/sync_schedule"
         },
         {
@@ -249,17 +259,17 @@
   },
   "permissions": {
     "http": {
-      "reason": "Read ListenBrainz feedback and tokens, and CritiqueBrainz ratings",
+      "reason": "Read ListenBrainz tokens, feedback, exports, and listens, and CritiqueBrainz ratings",
       "requiredHosts": ["api.listenbrainz.org", "critiquebrainz.org"]
     },
     "users": {
       "reason": "Act only for the Navidrome users assigned to this plugin"
     },
     "subsonicapi": {
-      "reason": "Read favorited tracks, search for MBID matches, and favorite or rate matched items"
+      "reason": "Read favorited tracks, search for MBID matches, favorite or rate matched items, and submit imported plays via scrobble"
     },
     "matcher": {
-      "reason": "Resolve ListenBrainz recording MBIDs to local tracks"
+      "reason": "Resolve ListenBrainz recording MBIDs and existing scrobble track IDs against the local library"
     },
     "library": {
       "reason": "Required by the matcher permission"
@@ -269,7 +279,25 @@
       "maxSize": "32MB"
     },
     "scheduler": {
-      "reason": "Run the periodic sync pass"
+      "reason": "Run the periodic sync pass and schedule export-poll wakeups"
+    },
+    "storage": {
+      "reason": "Stream and decompress ListenBrainz export ZIP archives during initial play-history backfill"
+    },
+    "taskqueue": {
+      "reason": "Run the initial play-history backfill in the background outside the 30-second scheduler timeout",
+      "maxConcurrency": 1,
+      "maxTaskDuration": 3600
+    },
+    "sqlite": {
+      "reason": "Store imported play fingerprints and per-user play-history sync watermarks",
+      "maxSize": "128MB",
+      "migrations": [
+        "CREATE TABLE history_state (nd_username TEXT PRIMARY KEY, watermark INTEGER NOT NULL DEFAULT 0, backfill_done INTEGER NOT NULL DEFAULT 0, dry_run_done INTEGER NOT NULL DEFAULT 0, active_task_id TEXT NOT NULL DEFAULT '', active_export_id INTEGER, export_poll_delay_sec INTEGER NOT NULL DEFAULT 30, next_poll_at INTEGER NOT NULL DEFAULT 0, downloaded_export_id INTEGER, updated_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE history_fingerprints (nd_username TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY (nd_username, fingerprint)) WITHOUT ROWID; CREATE TABLE history_leases (nd_username TEXT PRIMARY KEY, lease_until INTEGER NOT NULL DEFAULT 0);"
+      ]
+    },
+    "scrobbleRetriever": {
+      "reason": "Read existing Navidrome scrobbles to avoid double-counting plays already recorded locally"
     }
   }
 }

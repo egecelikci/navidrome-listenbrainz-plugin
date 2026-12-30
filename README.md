@@ -5,12 +5,23 @@
 > No person has thoroughly reviewed the design.
 > Expect rough edges and use at your own risk.
 
-Two-way sync between Navidrome Favorites (the heart) and ListenBrainz Loves, plus a one-way Rating sync from CritiqueBrainz into Navidrome.
+Two-way sync between Navidrome Favorites (the heart) and ListenBrainz Loves, opt-in play-history sync from ListenBrainz into Navidrome, plus a one-way Rating sync from CritiqueBrainz into Navidrome.
+
+Requires Navidrome **v0.66.0** or newer.
 
 ## ListenBrainz
 
 - ListenBrainz Love → mark the matching track as a Favorite in Navidrome
 - Navidrome Favorite → Love the recording on ListenBrainz
+- **Play-history sync (opt-in, off by default):**
+  - Initial full backfill runs once per user in the background (`TaskQueue`) via the ListenBrainz Export API, streaming the ZIP archive to plugin storage, decompressing in WASM, matching exact recording MBIDs against your library, skipping plays already recorded in Navidrome (`ScrobbleRetriever`), and submitting missing plays with their original timestamps.
+  - Ongoing incremental catch-up runs on the existing sync schedule via `/1/user/{user}/listens?min_ts=<watermark>` instead of requesting new exports.
+
+> [!IMPORTANT]
+> **Prevent scrobble echo before enabling live play-history sync:** Navidrome forwards Subsonic `/scrobble` submissions to external scrobblers (such as Navidrome's built-in ListenBrainz scrobbler) whenever a player has **Scrobbling** enabled.
+> Run once with `sync_history = true` and `dry_run = true` so this plugin registers a `navidrome-listenbrainz-plugin []` player (or `<plugin-id> []` if you renamed the `.ndp` file) for each linked user.
+> Navidrome creates players per user, so open **Settings → Players** and switch **Scrobbling OFF** on **every linked user's** `navidrome-listenbrainz-plugin []` player before turning `dry_run` off, or imported plays will be forwarded back to ListenBrainz as duplicates.
+> Turning Scrobbling off for the player suppresses external forwarding only; Navidrome still records the imported play counts and scrobble history locally.
 
 ## CritiqueBrainz
 
@@ -31,7 +42,7 @@ Then:
 
 1. Enable the plugin and assign the user(s) it may act for.
 2. Add a user link: Navidrome username and ListenBrainz token.
-3. Leave `dry_run` on for the first pass, review the log, then turn it off.
+3. Leave `dry_run` on for the first pass, review the log, and — if you enabled `sync_history` — switch **Scrobbling OFF** for `navidrome-listenbrainz-plugin []` in Navidrome **Settings → Players** before turning `dry_run` off.
 
 ## Configuration
 
@@ -40,11 +51,12 @@ Then:
 | `user_links` | | required, `[{navidrome_username, listenbrainz_token, critiquebrainz_username?}]` |
 | `sync_inbound` | `true` | favorite tracks loved on ListenBrainz |
 | `sync_outbound` | `true` | love tracks favorited in Navidrome |
+| `sync_history` | `false` | opt-in ListenBrainz play-history sync (initial Export API backfill + incremental catch-up); disable Scrobbling for this plugin's player in **Settings → Players** first |
 | `sync_schedule` | `*/30 * * * *` | cron for the sync pass |
 | `dry_run` | `true` | log only, write nothing |
 | `batch_size` | `100` | matcher batch size |
 | `request_delay_ms` | `1000` | delay between API calls (min 1000) |
-| `max_per_run` | `500` | max changes per user per pass, counted separately for each of the two halves |
+| `max_per_run` | `500` | max changes per user per pass for Love sync and CritiqueBrainz sync (play-history sync uses its own per-pass limits) |
 | `cb_sync_artists` | both off | `{sync_rating, favorite_at}` applied to artist ratings |
 | `cb_sync_albums` | both off | `{sync_rating, favorite_at}` applied to release group (album) ratings |
 | `cb_sync_recordings` | both off | `{sync_rating, favorite_at}` applied to track ratings |
@@ -70,7 +82,9 @@ The `nd-pdk` dependency is fetched from the Navidrome repository, pinned to the 
 
 ## Notes
 
-Sync is keyed on MusicBrainz IDs. A love or rating with no local match is retried on later passes, so importing a missing album picks it up without a reset. Nothing is ever un-favorited, un-loved, or left unrated. The one exception is a copied rating, which overwrites a hand-set Navidrome rating for that item.
+Sync is keyed on MusicBrainz IDs. A love or rating with no local match is retried on later passes, and play-history sync never caches library misses permanently (so any interrupted/resumed backfill or incremental lookback resolves newly added tracks). Nothing is ever un-favorited, un-loved, or left unrated. The one exception is a copied rating, which overwrites a hand-set Navidrome rating for that item.
+
+Play-history deduplication checks both the plugin's private SQLite database (`history_fingerprints`) and Navidrome's existing scrobble history (`ScrobbleRetriever`, within ±5 seconds by track ID or recording MBID) so plays that originated in Navidrome are not double-counted. Ongoing incremental catch-up re-reads a 24-hour lookback window before the watermark so offline scrobbles and newly mapped recordings are not missed, and uses a short SQLite lease to prevent overlapping scheduled passes from double-counting. If a very large initial backfill exceeds Navidrome's 1-hour default `Plugins.MaxTaskDuration`, the plugin commits fingerprints after every batch and resumes from SQLite on the next pass without duplicating already-imported plays.
 
 One CritiqueBrainz entity can cover several local items: a release group may hold multiple releases. Every one of them receives the same rating or Favorite, up to 50 per entity.
 

@@ -2,7 +2,7 @@
 name = "navidrome-listenbrainz-plugin"
 version = "1.0.1"
 edition = "2021"
-description = "Two-way loved-track sync with ListenBrainz and rating sync from CritiqueBrainz"
+description = "Two-way loved-track sync and opt-in play-history sync with ListenBrainz, plus rating sync from CritiqueBrainz"
 authors = ["egecelikci"]
 license = "GPL-3.0"
 
@@ -15,6 +15,7 @@ nd-pdk = { git = "https://github.com/navidrome/navidrome", rev = "759695ae53a36c
 extism-pdk = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = "s"
