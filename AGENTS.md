@@ -40,7 +40,7 @@ Never use "star" or "heart" for the Navidrome Favorite in prose, log messages, c
 
 **Already shipped on top of Phase 1: one-way CritiqueBrainz rating sync** (§7, last subsection). It reads public CritiqueBrainz ratings and applies them to the matching Navidrome artist, album, or song, optionally marking items at or above a configured rating as Favorites. It is inbound-only and does not write to CritiqueBrainz. Do not remove it as out of scope — it is implemented, configured through `cb_sync_*`, and needs the `critiquebrainz.org` HTTP host and the `search3`/`setRating` Subsonic calls that §10 records.
 
-**Opt-in play-history sync (§8):** requires Navidrome `v0.66.0+` (`HTTP.Execute`, `Storage`, `TaskQueue` with `maxTaskDuration`, `SQLite`, `ScrobbleRetriever`). Disabled by default (`sync_history: false`) and respects `dry_run`. Runs a one-time full backfill per user via `TaskQueue` using the ListenBrainz Export API (streamed directly to `/storage` and decompressed in WASM), followed by ongoing incremental catch-up on the existing schedule via `GET /1/user/<user>/listens?min_ts=<watermark>`. Uses `ScrobbleRetriever` to avoid double-counting plays already recorded in Navidrome. Users must disable Scrobbling for this plugin's player in Navidrome **Settings → Players** before enabling live play-history sync to prevent scrobble echo back to ListenBrainz.
+**Opt-in play-history sync (§8):** requires Navidrome `v0.66.0+` (`HTTP.Execute`, `Storage`, `TaskQueue` with `maxTaskDuration`, `SQLite`, `ScrobbleRetriever`). Disabled by default (`sync_history: false`) and respects `dry_run`. Runs a one-time full backfill per user via `TaskQueue` using the ListenBrainz Export API (streamed directly to `/storage` and decompressed in WASM), followed by ongoing incremental catch-up on the existing schedule via `GET /1/user/<user>/listens?min_ts=<watermark>`. Uses `ScrobbleRetriever` to avoid double-counting plays already recorded in Navidrome. Live play-history import is gated on a completed dry-run pass for that user and `confirm_player_scrobbling_disabled: true`; users must disable Scrobbling for this plugin's player in Navidrome **Settings → Players** before confirming, to prevent scrobble echo back to ListenBrainz.
 
 **Explicitly out of scope for now:** live-play scrobbling to ListenBrainz, hate (`-1`) propagation, and removal propagation (un-favorite/un-love) — see §7. No speculative capabilities, daemons, or UI.
 
@@ -113,7 +113,7 @@ Runs inside the same scheduled pass, once per enabled `cb_sync_*` rule. Nothing 
 6. **Known ceiling, not yet fixed.** Because the budget counts changes rather than rows, one pass walks the entity's whole rating list. The §6 30 s per-call kill therefore truncates the walk for an account with more than roughly **25 pages (~1250 unsettled ratings) in one entity type**, and the next pass restarts from offset 0. Settled rows are skipped without a lookup, so this converges for a rating history that is mostly matched — but a *permanent* backlog of more than ~1250 unmatched ratings ahead of newly added ones would starve the tail. The fix, when a library actually reaches that size, is a KVStore page cursor plus a per-pass page cap; it is deliberately not implemented while the largest real account is 4 pages.
 
 ## 8. Play-History Sync (opt-in, two-stage)
-Play-history sync is opt-in (`sync_history: false` by default), respects `dry_run`, and runs per linked user in two stages:
+Play-history sync is opt-in (`sync_history: false` by default), respects `dry_run`, and runs per linked user in two stages. Live backfill and live incremental catch-up both require `confirm_player_scrobbling_disabled: true`; live initial backfill additionally requires a completed dry-run pass for that user (`history_state.dry_run_done == 1`). Dry-run previews are never blocked by the confirmation checkbox, so the first run can register the plugin player before the admin disables Scrobbling on it.
 
 ### Stage 1: Initial full backfill (runs once per user via `TaskQueue`)
 1. **Register player:** call `subsonicapi::call("ping?u=<nd_username>")` upfront so the plugin's player (`navidrome-listenbrainz-plugin []`) appears in **Settings → Players** even on a dry run.
@@ -140,6 +140,7 @@ Play-history sync is opt-in (`sync_history: false` by default), respects `dry_ru
 ### Scrobble-echo warning (mandatory)
 - `server/subsonic/media_annotation.go` `Scrobble` calls `play_tracker.Submit`, which always calls `incPlay` (updating play counts and history) and forwards to external scrobblers only when `player.ScrobbleEnabled` is true.
 - The plugin's Subsonic player is named `<plugin-id> []` (`navidrome-listenbrainz-plugin []` by default) and defaults to `ScrobbleEnabled: true`. Administrators must switch Scrobbling OFF for that player in **Settings → Players** before enabling live play-history sync, or Navidrome will echo imported plays back to ListenBrainz as duplicates.
+- The plugin cannot read or change `player.ScrobbleEnabled` through the Navidrome plugin API. `confirm_player_scrobbling_disabled` is therefore an explicit acknowledgement, not a technical verification; the dry-run-first gate ensures the player has been registered and the confirmation hint has been logged before any live import runs.
 
 ## 9. Configuration Blueprint
 Configuration is JSON Schema (draft-07) + optional JSONForms `uiSchema` in the manifest, surfaced in Navidrome's UI. Read via `nd_pdk::host::config::{get, get_int, keys}` (or `pdk.GetConfig`). **Config is read-only to the plugin.** Phase 1 fields:
@@ -195,6 +196,7 @@ Configuration is JSON Schema (draft-07) + optional JSONForms `uiSchema` in the m
         "sync_inbound": { "type": "boolean", "title": "Favorite tracks loved on ListenBrainz", "default": true },
         "sync_outbound": { "type": "boolean", "title": "Love tracks favorited in Navidrome", "default": true },
         "sync_history": { "type": "boolean", "title": "Sync play history from ListenBrainz", "default": false },
+        "confirm_player_scrobbling_disabled": { "type": "boolean", "title": "Confirm Scrobbling is OFF for the plugin player", "default": false },
         "sync_schedule": { "type": "string", "title": "Sync cron expression", "default": "*/30 * * * *" },
         "dry_run": { "type": "boolean", "title": "Dry run (report only, write nothing)", "default": true },
         "batch_size": { "type": "integer", "title": "Items per matcher batch", "default": 100, "minimum": 1, "maximum": 1000 },
@@ -223,6 +225,7 @@ Configuration is JSON Schema (draft-07) + optional JSONForms `uiSchema` in the m
         { "type": "Control", "scope": "#/properties/sync_inbound" },
         { "type": "Control", "scope": "#/properties/sync_outbound" },
         { "type": "Control", "scope": "#/properties/sync_history" },
+        { "type": "Control", "scope": "#/properties/confirm_player_scrobbling_disabled" },
         { "type": "Control", "scope": "#/properties/sync_schedule" },
         { "type": "Control", "scope": "#/properties/dry_run" },
         { "type": "Control", "scope": "#/properties/batch_size" },
@@ -236,7 +239,7 @@ Configuration is JSON Schema (draft-07) + optional JSONForms `uiSchema` in the m
 
 - **UI schema must be a real JSONForms layout:** Navidrome passes `uiSchema` straight to JSONForms (`ui/src/plugin/SchemaConfigEditor.jsx`), so a bare property map is invalid and renders "No applicable renderer found." Always use a root `VerticalLayout` of `Control`s; array item fields are configured via `options.detail`. The password mask is `options.format: "password"` (the custom renderer checks `format`, not `ui:widget`).
 - **Non-string config values arrive JSON-encoded:** Navidrome stores config as `map[string]string`, marshalling arrays/objects to JSON (`plugins/manager_loader.go`). Parse `user_links` with `serde_json::from_str`.
-- **Defaults must be safe:** `dry_run` defaults to `true` and `sync_history` defaults to `false`; a first run reports what it would do and writes nothing until the administrator opts in.
+- **Defaults must be safe:** `dry_run` defaults to `true`, `sync_history` defaults to `false`, and `confirm_player_scrobbling_disabled` defaults to `false`; a first run reports what it would do and writes nothing until the administrator opts in, completes the dry-run, and confirms Scrobbling is OFF for the plugin player.
 
 ## 10. Platform Contract (capabilities, host services, permissions)
 Confirm names/signatures against the PDK source before calling.

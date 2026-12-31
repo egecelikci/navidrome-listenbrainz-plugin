@@ -68,6 +68,11 @@ const EXPORT_POLL_MAX_ERRORS: usize = 3;
 const EXPORT_REUSE_MAX_AGE_SECS: i64 = 24 * 60 * 60;
 /// Header timeout for streaming export ZIP downloads via `http::execute` (body read has no limit).
 const EXPORT_DOWNLOAD_HEADER_TIMEOUT_MS: i32 = 60_000;
+/// Guidance for the mandatory dry-run step before the first live play-history import.
+const DRY_RUN_FIRST_HINT: &str =
+    "run one pass with sync_history = true and dry_run = true until the preview completes";
+/// Guidance for the explicit scrobble-echo acknowledgement required before live imports.
+const CONFIRM_ECHO_HINT: &str = "set confirm_player_scrobbling_disabled after switching Scrobbling OFF for every linked user's 'navidrome-listenbrainz-plugin []' player (or '<installed .ndp filename> []' if the .ndp was renamed) in Navidrome Settings -> Players";
 
 /// Persistent per-user play-history sync state stored in the plugin's private SQLite database.
 #[derive(Debug, Clone, Default)]
@@ -335,6 +340,42 @@ struct ListenAdditionalInfo {
     recording_mbid: Option<String>,
 }
 
+/// Decision for an initial play-history backfill before it is enqueued or run.
+#[derive(Debug, PartialEq, Eq)]
+enum BackfillGate {
+    Run,
+    AlreadyDone,
+    DryRunAlreadyDone,
+    Blocked(&'static str),
+}
+
+/// Applies the dry-run-first and echo-confirmation gates to an initial backfill.
+/// Dry-run previews are always allowed so a first-run admin can register the plugin player
+/// and then disable Scrobbling on it before enabling live imports.
+fn backfill_gate(settings: &Settings, state: &HistoryState) -> BackfillGate {
+    if state.backfill_done {
+        return BackfillGate::AlreadyDone;
+    }
+    if settings.dry_run {
+        if state.dry_run_done {
+            return BackfillGate::DryRunAlreadyDone;
+        }
+        return BackfillGate::Run;
+    }
+    if !state.dry_run_done {
+        return BackfillGate::Blocked(DRY_RUN_FIRST_HINT);
+    }
+    if !settings.confirm_player_scrobbling_disabled {
+        return BackfillGate::Blocked(CONFIRM_ECHO_HINT);
+    }
+    BackfillGate::Run
+}
+
+/// Applies the echo-confirmation gate to live incremental catch-up.
+fn incremental_block(settings: &Settings) -> Option<&'static str> {
+    (!settings.dry_run && !settings.confirm_player_scrobbling_disabled).then_some(CONFIRM_ECHO_HINT)
+}
+
 /// Runs play-history sync for one user during a scheduled pass: enqueues the one-time backfill
 /// task if it has not completed yet (the Export API uses the token directly and does not need
 /// `lb_username`), or runs incremental `/listens` catch-up once it has.
@@ -357,14 +398,25 @@ pub(crate) fn sync_history_for_user(
         }
     };
     if !state.backfill_done {
-        if settings.dry_run && state.dry_run_done {
-            debug!(
+        match backfill_gate(settings, &state) {
+            BackfillGate::Run => enqueue_backfill_if_idle(&link.nd_username, &state, false),
+            BackfillGate::DryRunAlreadyDone => debug!(
                 "Play-history sync [dry-run]: preview already completed for '{}'; turn off dry_run to import",
                 link.nd_username
-            );
-            return false;
+            ),
+            BackfillGate::Blocked(reason) => warn!(
+                "Play-history sync: skipped for '{}': {reason}",
+                link.nd_username
+            ),
+            BackfillGate::AlreadyDone => {}
         }
-        enqueue_backfill_if_idle(&link.nd_username, &state, false);
+        return false;
+    }
+    if let Some(reason) = incremental_block(settings) {
+        warn!(
+            "Play-history sync: incremental catch-up skipped for '{}': {reason}",
+            link.nd_username
+        );
         return false;
     }
     let Some(lb_username) = lb_username else {
@@ -401,10 +453,13 @@ pub(crate) fn resume_history_backfill(nd_username: &str) {
             return;
         }
     };
-    if state.backfill_done || (settings.dry_run && state.dry_run_done) {
-        return;
+    match backfill_gate(&settings, &state) {
+        BackfillGate::Run => enqueue_backfill_if_idle(nd_username, &state, true),
+        BackfillGate::AlreadyDone | BackfillGate::DryRunAlreadyDone => {}
+        BackfillGate::Blocked(reason) => {
+            warn!("Play-history sync: backfill resume skipped for '{nd_username}': {reason}")
+        }
     }
-    enqueue_backfill_if_idle(nd_username, &state, true);
 }
 
 /// Pure guard deciding whether a periodic cron tick may enqueue a backfill task, or whether a
@@ -484,12 +539,6 @@ pub(crate) fn run_history_backfill_task(nd_username: &str) -> String {
         return "user not assigned".to_string();
     }
 
-    // Ping registers this user's Subsonic player in Navidrome Settings -> Players even during a
-    // dry run so administrators can disable Scrobbling on every linked user's player before live sync.
-    if !ping_subsonic(link) {
-        return "subsonic ping failed".to_string();
-    }
-
     let mut state = match load_history_state(nd_username) {
         Ok(state) => state,
         Err(e) => {
@@ -497,8 +546,20 @@ pub(crate) fn run_history_backfill_task(nd_username: &str) -> String {
             return format!("sqlite load failed: {e}");
         }
     };
-    if state.backfill_done {
-        return "backfill already done".to_string();
+    match backfill_gate(&settings, &state) {
+        BackfillGate::Run => {}
+        BackfillGate::AlreadyDone => return "backfill already done".to_string(),
+        BackfillGate::DryRunAlreadyDone => return "dry-run already completed".to_string(),
+        BackfillGate::Blocked(reason) => {
+            warn!("Play-history sync: backfill refused for '{nd_username}': {reason}");
+            return format!("blocked: {reason}");
+        }
+    }
+
+    // Ping registers this user's Subsonic player in Navidrome Settings -> Players even during a
+    // dry run so administrators can disable Scrobbling on every linked user's player before live sync.
+    if !ping_subsonic(link) {
+        return "subsonic ping failed".to_string();
     }
 
     let mut api = ApiState::default();
@@ -570,7 +631,7 @@ pub(crate) fn run_history_backfill_task(nd_username: &str) -> String {
     if settings.dry_run {
         state.dry_run_done = true;
         info!(
-            "Play-history sync [dry-run]: player 'navidrome-listenbrainz-plugin []' for '{nd_username}' is registered; switch Scrobbling OFF for every linked user's player in Navidrome Settings -> Players before turning off dry_run"
+            "Play-history sync [dry-run]: player 'navidrome-listenbrainz-plugin []' for '{nd_username}' is registered; switch Scrobbling OFF for every linked user's player in Navidrome Settings -> Players, then set confirm_player_scrobbling_disabled before turning off dry_run"
         );
         let _ = save_history_state(nd_username, &state);
     } else {
@@ -2193,6 +2254,66 @@ mod tests {
     use std::io::{Cursor, Write};
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
+
+    fn test_settings(dry_run: bool, confirm_player_scrobbling_disabled: bool) -> Settings {
+        Settings {
+            links: Vec::new(),
+            sync_inbound: false,
+            sync_outbound: false,
+            sync_history: true,
+            confirm_player_scrobbling_disabled,
+            dry_run,
+            batch_size: 100,
+            request_delay_ms: 1_000,
+            max_per_run: 500,
+            cb_rules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn backfill_gate_requires_dry_run_and_echo_confirmation_before_live_import() {
+        let fresh = HistoryState::default();
+        let dry_run_done = HistoryState {
+            dry_run_done: true,
+            ..Default::default()
+        };
+        let backfill_done = HistoryState {
+            backfill_done: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            backfill_gate(&test_settings(false, true), &fresh),
+            BackfillGate::Blocked(DRY_RUN_FIRST_HINT)
+        );
+        assert_eq!(
+            backfill_gate(&test_settings(false, false), &dry_run_done),
+            BackfillGate::Blocked(CONFIRM_ECHO_HINT)
+        );
+        assert_eq!(
+            backfill_gate(&test_settings(false, true), &dry_run_done),
+            BackfillGate::Run
+        );
+        assert_eq!(
+            backfill_gate(&test_settings(true, false), &fresh),
+            BackfillGate::Run
+        );
+        assert_eq!(
+            backfill_gate(&test_settings(true, false), &dry_run_done),
+            BackfillGate::DryRunAlreadyDone
+        );
+        assert_eq!(
+            backfill_gate(&test_settings(false, false), &backfill_done),
+            BackfillGate::AlreadyDone
+        );
+    }
+
+    #[test]
+    fn incremental_gate_requires_echo_confirmation_only_for_live_runs() {
+        assert!(incremental_block(&test_settings(false, false)).is_some());
+        assert_eq!(incremental_block(&test_settings(false, true)), None);
+        assert_eq!(incremental_block(&test_settings(true, false)), None);
+    }
 
     #[test]
     fn parse_listen_prefers_mbid_mapping_and_falls_back_to_additional_info() {

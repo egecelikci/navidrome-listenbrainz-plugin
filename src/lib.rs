@@ -142,6 +142,7 @@ pub(crate) struct Settings {
     pub(crate) sync_inbound: bool,
     pub(crate) sync_outbound: bool,
     pub(crate) sync_history: bool,
+    pub(crate) confirm_player_scrobbling_disabled: bool,
     pub(crate) dry_run: bool,
     pub(crate) batch_size: usize,
     pub(crate) request_delay_ms: u64,
@@ -203,6 +204,7 @@ pub(crate) fn load_settings() -> Option<Settings> {
         sync_inbound: read_bool("sync_inbound", true),
         sync_outbound: read_bool("sync_outbound", true),
         sync_history: read_bool("sync_history", false),
+        confirm_player_scrobbling_disabled: read_bool("confirm_player_scrobbling_disabled", false),
         dry_run: read_bool("dry_run", true),
         batch_size: read_int("batch_size", 100).clamp(1, 1000) as usize,
         request_delay_ms: read_int("request_delay_ms", MIN_REQUEST_DELAY_MS)

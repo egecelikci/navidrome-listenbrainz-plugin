@@ -19,8 +19,10 @@ Requires Navidrome **v0.66.0** or newer.
 
 > [!IMPORTANT]
 > **Prevent scrobble echo before enabling live play-history sync:** Navidrome forwards Subsonic `/scrobble` submissions to external scrobblers (such as Navidrome's built-in ListenBrainz scrobbler) whenever a player has **Scrobbling** enabled.
-> Run once with `sync_history = true` and `dry_run = true` so this plugin registers a `navidrome-listenbrainz-plugin []` player (or `<plugin-id> []` if you renamed the `.ndp` file) for each linked user.
-> Navidrome creates players per user, so open **Settings → Players** and switch **Scrobbling OFF** on **every linked user's** `navidrome-listenbrainz-plugin []` player before turning `dry_run` off, or imported plays will be forwarded back to ListenBrainz as duplicates.
+> Live play-history import refuses to run until two steps are complete: a dry-run preview must finish for the user, and `confirm_player_scrobbling_disabled` must be set.
+> Run once with `sync_history = true` and `dry_run = true` so this plugin registers a `navidrome-listenbrainz-plugin []` player (or `<installed .ndp filename> []` if you renamed the file) for each linked user.
+> Navidrome creates players per user, so open **Settings → Players** and switch **Scrobbling OFF** on **every linked user's** `navidrome-listenbrainz-plugin []` player. Then set `confirm_player_scrobbling_disabled = true` and turn `dry_run` off.
+> The plugin cannot verify this Navidrome setting itself, so the checkbox is an acknowledgement rather than a technical guarantee.
 > Turning Scrobbling off for the player suppresses external forwarding only; Navidrome still records the imported play counts and scrobble history locally.
 
 ## CritiqueBrainz
@@ -42,7 +44,7 @@ Then:
 
 1. Enable the plugin and assign the user(s) it may act for.
 2. Add a user link: Navidrome username and ListenBrainz token.
-3. Leave `dry_run` on for the first pass, review the log, and — if you enabled `sync_history` — switch **Scrobbling OFF** for every linked user's `navidrome-listenbrainz-plugin []` player in Navidrome **Settings → Players** before turning `dry_run` off.
+3. Leave `dry_run` on for the first pass and review the log. If you enabled `sync_history`, wait for the dry-run preview to finish so the plugin player is registered, then switch **Scrobbling OFF** for every linked user's `navidrome-listenbrainz-plugin []` player in Navidrome **Settings → Players**, set `confirm_player_scrobbling_disabled`, and only then turn `dry_run` off.
 
 ## Verify
 
@@ -62,7 +64,8 @@ When verifying an older release signed with a rotated key, pass `-O verify-time=
 | `user_links` | | required, `[{navidrome_username, listenbrainz_token, critiquebrainz_username?}]` |
 | `sync_inbound` | `true` | favorite tracks loved on ListenBrainz |
 | `sync_outbound` | `true` | love tracks favorited in Navidrome |
-| `sync_history` | `false` | opt-in ListenBrainz play-history sync (initial Export API backfill + incremental catch-up); disable Scrobbling for this plugin's player in **Settings → Players** first |
+| `sync_history` | `false` | opt-in ListenBrainz play-history sync (initial Export API backfill + incremental catch-up); live import requires a completed dry-run and `confirm_player_scrobbling_disabled` |
+| `confirm_player_scrobbling_disabled` | `false` | acknowledgement that Scrobbling is OFF for every linked user's plugin player in **Settings → Players**; required before live play-history import |
 | `sync_schedule` | `*/30 * * * *` | cron for the sync pass |
 | `dry_run` | `true` | log only, write nothing |
 | `batch_size` | `100` | matcher batch size |
@@ -99,6 +102,8 @@ Play-history deduplication checks both the plugin's private SQLite database (`hi
 Ongoing incremental catch-up re-reads a 24-hour lookback window before the watermark so offline scrobbles and newly mapped recordings are not missed, and uses a short SQLite lease to prevent overlapping scheduled passes from double-counting.
 If a very large initial backfill exceeds Navidrome's 1-hour default `Plugins.MaxTaskDuration`, the plugin commits fingerprints after every batch and resumes from SQLite on the next pass without duplicating already-imported plays.
 Note two deduplication limits: plays recorded on Navidrome before v0.55.0 (when Navidrome added per-play timestamp rows to its `scrobbles` table) only exist as aggregate `play_count` totals and are invisible to `ScrobbleRetriever`, so importing ListenBrainz history from that pre-v0.55.0 period will add to those older counts; likewise, plays submitted separately to ListenBrainz and Navidrome more than 5 seconds apart (for example track start vs track end) are treated as distinct plays.
+
+The plugin cannot read Navidrome's player Scrobbling setting, so it cannot verify that `confirm_player_scrobbling_disabled` is actually true in **Settings → Players**. It enforces the dry-run-first sequence and requires the explicit confirmation, but the admin remains responsible for turning Scrobbling OFF on the plugin player.
 
 One CritiqueBrainz entity can cover several local items: a release group may hold multiple releases. Every one of them receives the same rating or Favorite, up to 50 per entity.
 

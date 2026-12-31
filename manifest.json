@@ -115,7 +115,13 @@
         "sync_history": {
           "type": "boolean",
           "title": "Sync play history from ListenBrainz",
-          "description": "Opt-in. Imports your full ListenBrainz listen history once via the Export API, then catches up incrementally on the sync schedule. IMPORTANT: Before turning off dry_run, switch Scrobbling OFF for every linked user's 'navidrome-listenbrainz-plugin []' player in Navidrome Settings -> Players, or imported plays will be echoed back to ListenBrainz as duplicates.",
+          "description": "Opt-in. Imports your full ListenBrainz listen history once via the Export API, then catches up incrementally on the sync schedule. Live import requires a completed dry-run pass and confirm_player_scrobbling_disabled; without them it refuses to start.",
+          "default": false
+        },
+        "confirm_player_scrobbling_disabled": {
+          "type": "boolean",
+          "title": "Confirm Scrobbling is OFF for the plugin player",
+          "description": "Required before live play-history import. First run with sync_history and dry_run on until the preview completes; that registers the plugin's player. Then switch Scrobbling OFF for every linked user's 'navidrome-listenbrainz-plugin []' player (or '<installed .ndp filename> []' if the file was renamed) in Navidrome Settings -> Players, and check this box. Otherwise imported plays are echoed back to ListenBrainz as duplicates. The plugin cannot verify this Navidrome setting itself.",
           "default": false
         },
         "sync_schedule": {
@@ -191,6 +197,10 @@
         {
           "type": "Control",
           "scope": "#/properties/sync_history"
+        },
+        {
+          "type": "Control",
+          "scope": "#/properties/confirm_player_scrobbling_disabled"
         },
         {
           "type": "Control",
