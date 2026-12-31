@@ -1,7 +1,7 @@
 {
   "name": "Navidrome ListenBrainz Sync",
   "author": "egecelikci",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Two-way loved-track sync and opt-in play-history sync with ListenBrainz, plus rating sync from CritiqueBrainz",
   "website": "https://github.com/egecelikci/navidrome-listenbrainz-plugin",
   "config": {
